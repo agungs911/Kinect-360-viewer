@@ -1,33 +1,58 @@
-name: Build Android APK
+name: Build KinectOTGViewer APK
 
 on:
   push:
-    branches: ["main", "master"]
+    branches: [ "main", "master" ]
   workflow_dispatch:
 
 jobs:
-  build:
+  build-apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
-          distribution: "temurin"
-          java-version: "17"
-      - uses: android-actions/setup-android@v3
-      - name: Install Android SDK 34, NDK & CMake
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK, NDK & CMake
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1" "ndk;26.3.11579264"
-      - uses: gradle/actions/setup-gradle@v4
+          ANDROID_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDK_MGR="$(find "$ANDROID_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -r | head -n 1)"
+          mkdir -p "$ANDROID_ROOT/licenses"
+          printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee" > "$ANDROID_ROOT/licenses/android-sdk-license"
+          printf "\n84831b9409646a918e30573bab4c9c91346d8abd" > "$ANDROID_ROOT/licenses/android-sdk-preview-license"
+          if [ -n "$SDK_MGR" ]; then
+            (yes | "$SDK_MGR" --sdk_root="$ANDROID_ROOT" --licenses >/dev/null 2>&1) || true
+            "$SDK_MGR" --sdk_root="$ANDROID_ROOT" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1" "ndk;26.3.11579264"
+          fi
+          echo "ANDROID_HOME=$ANDROID_ROOT" >> "$GITHUB_ENV"
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.7"
+          gradle-version: '8.7'
+
       - name: Build Debug APK
         run: |
-          PROJECT_DIR="$(dirname "$(find . -maxdepth 3 -name 'settings.gradle.kts' | head -n 1)")"
+          FOUND="$(find . -maxdepth 3 -name 'settings.gradle.kts' | head -n 1)"
+          if [ -z "$FOUND" ]; then
+            echo "Error: settings.gradle.kts tidak ditemukan."
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$FOUND")"
+          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "Error: Folder app/ belum ada di repository."
+            exit 1
+          fi
           cd "$PROJECT_DIR"
           gradle assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
+
+      - name: Upload APK Siap Pasang
+        uses: actions/upload-artifact@v4
         with:
           name: KinectOTGViewer-debug-apk
           path: "**/app/build/outputs/apk/debug/app-debug.apk"
