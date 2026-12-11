@@ -1,0 +1,585 @@
+#include <jni.h>
+#include <android/log.h>
+#include <linux/usbdevice_fs.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <poll.h>
+#include <unistd.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#define LOG_TAG "KinectOTG"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+static constexpr int WIDTH = 640;
+static constexpr int HEIGHT = 480;
+static constexpr int IR_RAW_HEIGHT = 488; // Kinect 360 IR mengirim 640x488 (8 baris bawah metadata)
+static constexpr int PIXELS = WIDTH * HEIGHT;
+static constexpr int IR_RAW_SIZE = WIDTH * IR_RAW_HEIGHT; // 312,320 byte
+static constexpr int DEPTH_PACKED_SIZE = 422400; // 640*480*11/8 (240 paket x 1760B)
+static constexpr int NUM_URBS_PER_EP = 20;
+
+struct StreamAssembly {
+    bool synced = false;
+    uint8_t expectedSeq = 0;
+    int writePos = 0;
+    int stride = 0;
+    int receivedPkts = 0;
+    long long lastCommitMs = 0;
+
+    void reset() {
+        synced = false;
+        expectedSeq = 0;
+        writePos = 0;
+        stride = 0;
+        receivedPkts = 0;
+    }
+};
+
+static std::atomic<bool> g_running{false};
+static int g_fd = -1;
+static int g_mode = 2; // 0=Depth, 1=IR, 2=Dual TDM
+static uint8_t g_epDepth = 0x82;
+static uint8_t g_epIr = 0x81;
+static int g_pktDepth = 1920;
+static int g_pktIr = 1920;
+static uint16_t g_tag = 1;
+
+static uint16_t g_depthMmLut[2048];
+static uint8_t g_depthWork[DEPTH_PACKED_SIZE];
+static uint8_t g_irWork[IR_RAW_SIZE];
+static StreamAssembly g_depthAsm;
+static StreamAssembly g_irAsm;
+
+static uint8_t g_depthReadyBuf[DEPTH_PACKED_SIZE];
+static uint8_t g_irReadyBuf[PIXELS];
+static uint8_t g_depthScratch[DEPTH_PACKED_SIZE];
+static uint8_t g_irScratch[PIXELS];
+static uint16_t g_depthUnpacked[PIXELS];
+static std::mutex g_frameMutex;
+static bool g_depthReady = false;
+static bool g_irReady = false;
+static std::thread g_usbThread;
+
+static int g_tdmPhase = 0; // 0=Depth, 1=IR saat g_mode==2
+static bool g_tdmGotFrame = false;
+
+static std::atomic<int> g_statDepthFps{0};
+static std::atomic<int> g_statIrFps{0};
+static std::atomic<int> g_statDepthPkt{0};
+static std::atomic<int> g_statIrPkt{0};
+static std::atomic<int> g_statDroppedFrames{0};
+static std::atomic<int> g_statIsoErrors{0};
+static std::atomic<int> g_statLastFlag{0};
+static std::atomic<int> g_statActiveUrbs{0};
+static std::atomic<int> g_statRegErrors{0};
+static std::atomic<int> g_statLastPktLen{0};
+
+static int g_cntDepthFrames = 0;
+static int g_cntIrFrames = 0;
+static int g_cntDepthPkts = 0;
+static int g_cntIrPkts = 0;
+static int g_cntDropped = 0;
+static int g_cntIsoErrors = 0;
+static int g_lastFlagSeen = 0;
+static int g_lastPktLenSeen = 0;
+
+static long long nowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+}
+
+static void initDepthLut() {
+    for (int i = 0; i < 2048; ++i) {
+        if (i == 0 || i >= 2047) {
+            g_depthMmLut[i] = 0;
+        } else {
+            double meters = 0.1236 * std::tan(static_cast<double>(i) / 2842.5 + 1.1863);
+            int mm = static_cast<int>(meters * 1000.0);
+            g_depthMmLut[i] = (mm > 0 && mm < 65535) ? static_cast<uint16_t>(mm) : 0;
+        }
+    }
+}
+
+static int ps1080WriteReg(int fd, uint16_t reg, uint16_t value) {
+    uint8_t cmd[12];
+    cmd[0] = 0x47; // 'G'
+    cmd[1] = 0x4D; // 'M'
+    cmd[2] = 0x02; cmd[3] = 0x00; // 2 words
+    cmd[4] = 0x03; cmd[5] = 0x00; // write reg opcode
+    cmd[6] = static_cast<uint8_t>(g_tag & 0xFF);
+    cmd[7] = static_cast<uint8_t>((g_tag >> 8) & 0xFF);
+    cmd[8] = static_cast<uint8_t>(reg & 0xFF);
+    cmd[9] = static_cast<uint8_t>((reg >> 8) & 0xFF);
+    cmd[10] = static_cast<uint8_t>(value & 0xFF);
+    cmd[11] = static_cast<uint8_t>((value >> 8) & 0xFF);
+    g_tag++;
+
+    usbdevfs_ctrltransfer out{};
+    out.bRequestType = 0x40;
+    out.bRequest = 0x00;
+    out.wValue = 0x0000;
+    out.wIndex = 0x0000;
+    out.wLength = sizeof(cmd);
+    out.timeout = 1000;
+    out.data = cmd;
+    int rc = ioctl(fd, USBDEVFS_CONTROL, &out);
+    if (rc < 0) {
+        g_statRegErrors.fetch_add(1);
+        return rc;
+    }
+
+    uint8_t ack[512];
+    usbdevfs_ctrltransfer in{};
+    in.bRequestType = 0xC0;
+    in.bRequest = 0x00;
+    in.wValue = 0x0000;
+    in.wIndex = 0x0000;
+    in.wLength = sizeof(ack);
+    in.timeout = 500;
+    in.data = ack;
+    int inRc = ioctl(fd, USBDEVFS_CONTROL, &in);
+    if (inRc < 4 || ack[0] != 0x52 || ack[1] != 0x42) {
+        g_statRegErrors.fetch_add(1);
+    }
+    return 0;
+}
+
+static void unpackDepth11Bit(const uint8_t* src, uint16_t* dst) {
+    const int groups = PIXELS / 8;
+    int s = 0, d = 0;
+    for (int i = 0; i < groups; ++i) {
+        dst[d + 0] = ((src[s+0] << 3) | (src[s+1] >> 5)) & 0x7FF;
+        dst[d + 1] = (((src[s+1] & 0x1F) << 6) | (src[s+2] >> 2)) & 0x7FF;
+        dst[d + 2] = (((src[s+2] & 0x03) << 9) | (src[s+3] << 1) | (src[s+4] >> 7)) & 0x7FF;
+        dst[d + 3] = (((src[s+4] & 0x7F) << 4) | (src[s+5] >> 4)) & 0x7FF;
+        dst[d + 4] = (((src[s+5] & 0x0F) << 7) | (src[s+6] >> 1)) & 0x7FF;
+        dst[d + 5] = (((src[s+6] & 0x01) << 10) | (src[s+7] << 2) | (src[s+8] >> 6)) & 0x7FF;
+        dst[d + 6] = (((src[s+8] & 0x3F) << 5) | (src[s+9] >> 3)) & 0x7FF;
+        dst[d + 7] = (((src[s+9] & 0x07) << 8) | src[s+10]) & 0x7FF;
+        s += 11;
+        d += 8;
+    }
+}
+
+static void renderDepthRgba(const uint16_t* raw, uint8_t* rgbaOut) {
+    for (int i = 0; i < PIXELS; ++i) {
+        uint16_t mm = g_depthMmLut[raw[i] & 0x7FF];
+        int o = i * 4;
+        if (mm < 420 || mm > 4800) {
+            rgbaOut[o + 0] = 7;
+            rgbaOut[o + 1] = 9;
+            rgbaOut[o + 2] = 14;
+            rgbaOut[o + 3] = 255;
+        } else {
+            float t = 1.0f - static_cast<float>(mm - 420) / 4380.0f;
+            rgbaOut[o + 0] = static_cast<uint8_t>(std::min(255.0f, std::max(0.0f, t * 255.0f)));
+            rgbaOut[o + 1] = static_cast<uint8_t>(std::min(255.0f, std::max(0.0f, (1.0f - std::abs(t - 0.5f) * 2.0f) * 240.0f)));
+            rgbaOut[o + 2] = static_cast<uint8_t>(std::min(255.0f, std::max(0.0f, (1.0f - t) * 230.0f)));
+            rgbaOut[o + 3] = 255;
+        }
+    }
+}
+
+static void processIsoPacket(const uint8_t* data, int len, bool isDepth) {
+    if (len <= 12) return;
+    if (data[0] != 0x52 || data[1] != 0x42) return; // 'R' 'B'
+
+    uint8_t flag = data[3];
+    uint8_t nibble = flag & 0x0F;
+    uint8_t seq = data[5];
+    g_lastFlagSeen = static_cast<int>(flag);
+    g_lastPktLenSeen = len;
+
+    if (isDepth) g_cntDepthPkts++;
+    else g_cntIrPkts++;
+
+    if (nibble != 0x01 && nibble != 0x02 && nibble != 0x05) return;
+
+    const uint8_t* payload = data + 12;
+    int plen = len - 12;
+
+    StreamAssembly& st = isDepth ? g_depthAsm : g_irAsm;
+    uint8_t* workBuf = isDepth ? g_depthWork : g_irWork;
+    const int capacity = isDepth ? DEPTH_PACKED_SIZE : IR_RAW_SIZE;
+    const int defaultStride = isDepth ? 1760 : 1908;
+
+    if (nibble == 0x01) {
+        // Start of Frame (SOF) — bersihkan buffer kerja agar tidak pernah mencampur garis frame lama
+        std::memset(workBuf, 0, capacity);
+        st.synced = true;
+        st.writePos = 0;
+        st.receivedPkts = 1;
+        st.expectedSeq = static_cast<uint8_t>(seq + 1);
+        st.stride = (plen > 0) ? plen : defaultStride;
+    } else {
+        if (!st.synced) return;
+        uint8_t delta = static_cast<uint8_t>(seq - st.expectedSeq);
+        if (delta > 0) {
+            int stride = (st.stride > 0) ? st.stride : defaultStride;
+            if (delta <= 64) {
+                st.writePos += static_cast<int>(delta) * stride;
+            } else {
+                st.synced = false;
+                g_cntDropped++;
+                return;
+            }
+        }
+        st.expectedSeq = static_cast<uint8_t>(seq + 1);
+        st.receivedPkts++;
+        if (nibble == 0x02 && plen > 0) {
+            st.stride = plen;
+        }
+    }
+
+    if (st.writePos < capacity) {
+        int copy = std::min(plen, capacity - st.writePos);
+        if (copy > 0) {
+            std::memcpy(workBuf + st.writePos, payload, copy);
+            st.writePos += copy;
+        }
+    } else {
+        st.writePos += plen;
+    }
+
+    if (nibble == 0x05) {
+        long long t = nowMs();
+        // Depth utuh = 240 paket (422,400B); IR utuh = 164 paket (312,320B).
+        // Wajibkan >= 70% paket utuh (atau >= 45% jika sudah >500ms belum ada frame masuk) agar bebas garis acak.
+        bool starved = (st.lastCommitMs == 0 || (t - st.lastCommitMs) > 500);
+        int minPkts = isDepth ? (starved ? 108 : 168) : (starved ? 74 : 115);
+        int minBytes = isDepth ? (starved ? 220000 : 330000) : (starved ? 150000 : 235000);
+        bool validFrame = (st.receivedPkts >= minPkts && st.writePos >= minBytes);
+        st.synced = false;
+
+        if (validFrame) {
+            st.lastCommitMs = t;
+            {
+                std::lock_guard<std::mutex> lock(g_frameMutex);
+                if (isDepth) {
+                    std::memcpy(g_depthReadyBuf, g_depthWork, DEPTH_PACKED_SIZE);
+                    g_depthReady = true;
+                    g_cntDepthFrames++;
+                } else {
+                    std::memcpy(g_irReadyBuf, g_irWork, PIXELS);
+                    g_irReady = true;
+                    g_cntIrFrames++;
+                }
+            }
+            if (g_mode == 2 && ((g_tdmPhase == 0 && isDepth) || (g_tdmPhase == 1 && !isDepth))) {
+                g_tdmGotFrame = true;
+            }
+        } else {
+            g_cntDropped++;
+        }
+    }
+}
+
+struct UrbSlot {
+    usbdevfs_urb* urb = nullptr;
+    uint8_t* buf = nullptr;
+    int pktSize = 1920;
+    int pktsPerUrb = 8;
+};
+
+static void usbIsoThreadMain() {
+    // Prioritas tinggi agar penjadwal Android tidak menunda pembacaan microframe USB OTG
+    setpriority(PRIO_PROCESS, 0, -19);
+
+    std::vector<UrbSlot> slots;
+    g_depthAsm.reset();
+    g_irAsm.reset();
+    g_depthAsm.lastCommitMs = 0;
+    g_irAsm.lastCommitMs = 0;
+    g_cntDepthFrames = 0;
+    g_cntIrFrames = 0;
+    g_cntDepthPkts = 0;
+    g_cntIrPkts = 0;
+    g_cntDropped = 0;
+    g_cntIsoErrors = 0;
+    g_lastFlagSeen = 0;
+    g_lastPktLenSeen = 0;
+    g_tdmGotFrame = false;
+
+    auto submitIsoEp = [&](uint8_t epAddr, int pktSize) {
+        int clampedPkt = std::max(512, std::min(3072, pktSize));
+        int pktsPerUrb = std::max(4, std::min(8, 16384 / clampedPkt)); // <= 16 KB
+        for (int i = 0; i < NUM_URBS_PER_EP; ++i) {
+            size_t urbSz = sizeof(usbdevfs_urb) + pktsPerUrb * sizeof(usbdevfs_iso_packet_desc);
+            auto* urb = static_cast<usbdevfs_urb*>(std::calloc(1, urbSz));
+            auto* buf = static_cast<uint8_t*>(std::malloc(clampedPkt * pktsPerUrb));
+            urb->type = USBDEVFS_URB_TYPE_ISO;
+            urb->flags = USBDEVFS_URB_ISO_ASAP;
+            urb->endpoint = epAddr;
+            urb->buffer = buf;
+            urb->buffer_length = clampedPkt * pktsPerUrb;
+            urb->number_of_packets = pktsPerUrb;
+            for (int p = 0; p < pktsPerUrb; ++p) {
+                urb->iso_frame_desc[p].length = clampedPkt;
+            }
+            if (ioctl(g_fd, USBDEVFS_SUBMITURB, urb) == 0) {
+                slots.push_back(UrbSlot{urb, buf, clampedPkt, pktsPerUrb});
+            } else {
+                std::free(buf);
+                std::free(urb);
+            }
+        }
+    };
+
+    if (g_mode == 0 || g_mode == 2) submitIsoEp(g_epDepth, g_pktDepth);
+    if (g_mode == 1 || g_mode == 2) submitIsoEp(g_epIr, g_pktIr);
+    g_statActiveUrbs.store(static_cast<int>(slots.size()));
+
+    auto lastStatTick = std::chrono::steady_clock::now();
+    auto tdmPhaseTick = std::chrono::steady_clock::now();
+
+    while (g_running.load()) {
+        pollfd pfd{g_fd, POLLOUT, 0};
+        int pr = poll(&pfd, 1, 20);
+        if (pr > 0) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+            usbdevfs_urb* completed = nullptr;
+            while (g_running.load() && ioctl(g_fd, USBDEVFS_REAPURBNDELAY, &completed) == 0 && completed) {
+                bool isDepth = (completed->endpoint == g_epDepth);
+                int slotPktSize = isDepth ? g_pktDepth : g_pktIr;
+                if (completed->number_of_packets > 0 && completed->buffer_length > 0) {
+                    slotPktSize = completed->buffer_length / completed->number_of_packets;
+                }
+                auto* base = static_cast<uint8_t*>(completed->buffer);
+                for (int p = 0; p < completed->number_of_packets; ++p) {
+                    const auto& desc = completed->iso_frame_desc[p];
+                    if (desc.status != 0) {
+                        g_cntIsoErrors++;
+                    }
+                    if (desc.actual_length > 12 && desc.actual_length <= static_cast<unsigned int>(slotPktSize)) {
+                        processIsoPacket(base + p * slotPktSize, static_cast<int>(desc.actual_length), isDepth);
+                    }
+                    completed->iso_frame_desc[p].length = slotPktSize;
+                    completed->iso_frame_desc[p].actual_length = 0;
+                    completed->iso_frame_desc[p].status = 0;
+                }
+                if (g_running.load()) {
+                    completed->flags = USBDEVFS_URB_ISO_ASAP;
+                    ioctl(g_fd, USBDEVFS_SUBMITURB, completed);
+                }
+            }
+        }
+
+        auto now = std::chrono::steady_clock::now();
+
+        // Time-Division Multiplexing (TDM): Kinect 360 memakai 1 sensor CMOS IR bersama untuk Depth & IR.
+        // Bergantian cepat per frame menghindari tabrakan register PS1080 dan menghemat 50% bandwidth OTG.
+        if (g_mode == 2) {
+            auto phaseMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - tdmPhaseTick).count();
+            if (g_tdmGotFrame || phaseMs >= 260) {
+                if (g_tdmPhase == 0) {
+                    ps1080WriteReg(g_fd, 0x0006, 0x0000); // Depth OFF
+                    ps1080WriteReg(g_fd, 0x0005, 0x0003); // IR ON
+                    g_irAsm.reset();
+                    g_tdmPhase = 1;
+                } else {
+                    ps1080WriteReg(g_fd, 0x0005, 0x0000); // IR OFF
+                    ps1080WriteReg(g_fd, 0x0006, 0x0002); // Depth ON
+                    g_depthAsm.reset();
+                    g_tdmPhase = 0;
+                }
+                g_tdmGotFrame = false;
+                tdmPhaseTick = now;
+            }
+        }
+
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastStatTick).count() >= 1000) {
+            lastStatTick = now;
+            g_statDepthFps.store(g_cntDepthFrames);
+            g_statIrFps.store(g_cntIrFrames);
+            g_statDepthPkt.store(g_cntDepthPkts);
+            g_statIrPkt.store(g_cntIrPkts);
+            g_statDroppedFrames.store(g_cntDropped);
+            g_statIsoErrors.store(g_cntIsoErrors);
+            g_statLastFlag.store(g_lastFlagSeen);
+            g_statLastPktLen.store(g_lastPktLenSeen);
+            g_cntDepthFrames = 0;
+            g_cntIrFrames = 0;
+            g_cntDepthPkts = 0;
+            g_cntIrPkts = 0;
+            g_cntDropped = 0;
+            g_cntIsoErrors = 0;
+        }
+    }
+
+    for (auto& s : slots) {
+        ioctl(g_fd, USBDEVFS_DISCARDURB, s.urb);
+    }
+    usbdevfs_urb* reaped = nullptr;
+    for (int tries = 0; tries < 50; ++tries) {
+        if (ioctl(g_fd, USBDEVFS_REAPURBNDELAY, &reaped) == 0 && reaped) {
+            continue;
+        }
+        usleep(1000);
+    }
+    for (auto& s : slots) {
+        std::free(s.urb);
+        std::free(s.buf);
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_kinectviewer_otg_MainActivity_nativeStartKinect(
+        JNIEnv* /*env*/, jobject /*thiz*/,
+        jint fd, jint mode, jint altSetting,
+        jint epDepthAddr, jint epDepthPktSize,
+        jint epIrAddr, jint epIrPktSize,
+        jboolean javaAltSelected) {
+    if (g_running.load()) {
+        g_running.store(false);
+        if (g_usbThread.joinable()) g_usbThread.join();
+    }
+
+    initDepthLut();
+    {
+        std::lock_guard<std::mutex> lock(g_frameMutex);
+        g_depthReady = false;
+        g_irReady = false;
+        std::memset(g_depthWork, 0, sizeof(g_depthWork));
+        std::memset(g_irWork, 0, sizeof(g_irWork));
+    }
+
+    g_fd = fd;
+    g_mode = mode;
+    g_epDepth = static_cast<uint8_t>(epDepthAddr > 0 ? epDepthAddr : 0x82);
+    g_epIr = static_cast<uint8_t>(epIrAddr > 0 ? epIrAddr : 0x81);
+    g_pktDepth = (epDepthPktSize > 0) ? epDepthPktSize : 1920;
+    g_pktIr = (epIrPktSize > 0) ? epIrPktSize : 1920;
+    g_statRegErrors.store(0);
+
+    if (!javaAltSelected) {
+        usbdevfs_setinterface setIf{0, static_cast<unsigned int>(altSetting > 0 ? altSetting : 1)};
+        if (ioctl(g_fd, USBDEVFS_SETINTERFACE, &setIf) < 0) {
+            LOGE("USBDEVFS_SETINTERFACE alt=%d gagal", altSetting);
+        }
+    }
+
+    // Matikan stream terlebih dahulu sebelum konfigurasi register PS1080
+    ps1080WriteReg(g_fd, 0x0005, 0x0000);
+    ps1080WriteReg(g_fd, 0x0006, 0x0000);
+    usleep(12000);
+
+    if (g_mode == 0 || g_mode == 2) {
+        ps1080WriteReg(g_fd, 0x0105, 0x0000); // Mirror off
+        ps1080WriteReg(g_fd, 0x0012, 0x0003); // 11-bit depth
+        ps1080WriteReg(g_fd, 0x0013, 0x0001); // 640x480
+        ps1080WriteReg(g_fd, 0x0014, 0x001E); // 30 fps
+        ps1080WriteReg(g_fd, 0x0015, 0x0000);
+        ps1080WriteReg(g_fd, 0x0016, 0x0000);
+        ps1080WriteReg(g_fd, 0x0017, 0x0000);
+    }
+
+    if (g_mode == 1 || g_mode == 2) {
+        ps1080WriteReg(g_fd, 0x0106, 0x0000); // Mirror off
+        ps1080WriteReg(g_fd, 0x000C, 0x0000); // Format 8-bit raw/Bayer
+        ps1080WriteReg(g_fd, 0x000D, 0x0001); // Resolusi 640x488
+        ps1080WriteReg(g_fd, 0x000E, 0x001E); // 30 fps
+        ps1080WriteReg(g_fd, 0x0019, 0x0000); // IR 8-bit
+    }
+
+    // Aktifkan SATU stream awal agar sensor CMOS tidak bertabrakan (Dual memakai TDM)
+    if (g_mode == 0 || g_mode == 2) {
+        g_tdmPhase = 0;
+        ps1080WriteReg(g_fd, 0x0006, 0x0002); // Depth ON
+    } else if (g_mode == 1) {
+        g_tdmPhase = 1;
+        ps1080WriteReg(g_fd, 0x0005, 0x0003); // IR Stream ON
+    }
+
+    g_running.store(true);
+    g_usbThread = std::thread(usbIsoThreadMain);
+    LOGI("Kinect OTG dimulai FD=%d mode=%d EP_D=0x%02x(%dB) EP_IR=0x%02x(%dB)", fd, mode, g_epDepth, g_pktDepth, g_epIr, g_pktIr);
+    return 0;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_kinectviewer_otg_MainActivity_nativePollFrames(
+        JNIEnv* env, jobject /*thiz*/, jobject depthBuf, jobject irBuf,
+        jboolean allowDepth, jboolean allowIr) {
+    bool copyDepth = false;
+    bool copyIr = false;
+    {
+        std::lock_guard<std::mutex> lock(g_frameMutex);
+        if (allowDepth && g_depthReady && (g_mode == 0 || g_mode == 2)) {
+            std::memcpy(g_depthScratch, g_depthReadyBuf, DEPTH_PACKED_SIZE);
+            g_depthReady = false;
+            copyDepth = true;
+        }
+        if (allowIr && g_irReady && (g_mode == 1 || g_mode == 2)) {
+            std::memcpy(g_irScratch, g_irReadyBuf, PIXELS);
+            g_irReady = false;
+            copyIr = true;
+        }
+    }
+
+    int flags = 0;
+    if (copyDepth) {
+        auto* out = static_cast<uint8_t*>(env->GetDirectBufferAddress(depthBuf));
+        if (out) {
+            unpackDepth11Bit(g_depthScratch, g_depthUnpacked);
+            renderDepthRgba(g_depthUnpacked, out);
+            flags |= 1;
+        }
+    }
+    if (copyIr) {
+        auto* out = static_cast<uint8_t*>(env->GetDirectBufferAddress(irBuf));
+        if (out) {
+            for (int i = 0; i < PIXELS; ++i) {
+                uint8_t v = g_irScratch[i];
+                out[i * 4 + 0] = v;
+                out[i * 4 + 1] = v;
+                out[i * 4 + 2] = v;
+                out[i * 4 + 3] = 255;
+            }
+            flags |= 2;
+        }
+    }
+    return flags;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_kinectviewer_otg_MainActivity_nativeGetStats(
+        JNIEnv* env, jobject /*thiz*/, jintArray outArr) {
+    if (!outArr || env->GetArrayLength(outArr) < 10) return;
+    jint vals[10] = {
+        g_statDepthFps.load(),
+        g_statIrFps.load(),
+        g_statDepthPkt.load(),
+        g_statIrPkt.load(),
+        g_statDroppedFrames.load(),
+        g_statIsoErrors.load(),
+        g_statLastFlag.load(),
+        g_statActiveUrbs.load(),
+        g_statRegErrors.load(),
+        g_statLastPktLen.load()
+    };
+    env->SetIntArrayRegion(outArr, 0, 10, vals);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_kinectviewer_otg_MainActivity_nativeStopKinect(
+        JNIEnv* /*env*/, jobject /*thiz*/) {
+    g_running.store(false);
+    if (g_usbThread.joinable()) g_usbThread.join();
+    if (g_fd >= 0) {
+        ps1080WriteReg(g_fd, 0x0005, 0x0000);
+        ps1080WriteReg(g_fd, 0x0006, 0x0000);
+        g_fd = -1;
+    }
+    LOGI("Kinect OTG dihentikan.");
+}
