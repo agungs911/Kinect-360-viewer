@@ -72,9 +72,6 @@ static bool g_depthReady = false;
 static bool g_irReady = false;
 static std::thread g_usbThread;
 
-static int g_tdmPhase = 0; // 0=Depth, 1=IR saat g_mode==2
-static bool g_tdmGotFrame = false;
-
 static std::atomic<int> g_statDepthFps{0};
 static std::atomic<int> g_statIrFps{0};
 static std::atomic<int> g_statDepthPkt{0};
@@ -153,17 +150,28 @@ static int ps1080WriteReg(int fd, uint16_t reg, uint16_t value, bool logToInit =
     cmd[10] = static_cast<uint8_t>(value & 0xFF);
     cmd[11] = static_cast<uint8_t>((value >> 8) & 0xFF);
 
-    usbdevfs_ctrltransfer out{};
-    out.bRequestType = 0x40;
-    out.bRequest = 0x00;
-    out.wValue = 0x0000;
-    out.wIndex = 0x0000;
-    out.wLength = sizeof(cmd);
-    out.timeout = 1500;
-    out.data = cmd;
-    int rc = ioctl(fd, USBDEVFS_CONTROL, &out);
+    int rc = -1;
+    int outErr = 0;
+    for (int outTry = 0; outTry < 2; ++outTry) {
+        usbdevfs_ctrltransfer out{};
+        out.bRequestType = 0x40;
+        out.bRequest = 0x00;
+        out.wValue = 0x0000;
+        out.wIndex = 0x0000;
+        out.wLength = sizeof(cmd);
+        out.timeout = 1500;
+        out.data = cmd;
+        rc = ioctl(fd, USBDEVFS_CONTROL, &out);
+        outErr = (rc < 0) ? errno : 0;
+        if (rc >= 0) break;
+        if (outErr == EPROTO || outErr == EAGAIN || outErr == ETIMEDOUT) {
+            usleep(40000); // beri jeda 40ms sebelum retry jika OTG host kena glitch microframe
+            continue;
+        }
+        break;
+    }
+
     if (rc < 0) {
-        int outErr = errno;
         if (outErrno) *outErrno = outErr;
         g_statRegErrors.fetch_add(1);
         char buf[160];
@@ -222,6 +230,9 @@ static int ps1080WriteReg(int fd, uint16_t reg, uint16_t value, bool logToInit =
         LOGI("%s", buf);
         appendInitLog(buf);
     }
+
+    // Jeda wajib 20ms antar perintah kontrol agar PS1080 & USB OTG Android tidak mengalami EPROTO (71)
+    usleep(20000);
     return 0;
 }
 
@@ -343,9 +354,6 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth) {
                     g_cntIrFrames++;
                 }
             }
-            if (g_mode == 2 && ((g_tdmPhase == 0 && isDepth) || (g_tdmPhase == 1 && !isDepth))) {
-                g_tdmGotFrame = true;
-            }
         } else {
             g_cntDropped++;
         }
@@ -376,7 +384,6 @@ static void usbIsoThreadMain() {
     g_cntIsoErrors = 0;
     g_lastFlagSeen = 0;
     g_lastPktLenSeen = 0;
-    g_tdmGotFrame = false;
     g_lastValidPktMs = nowMs();
 
     auto submitIsoEp = [&](uint8_t epAddr, int pktSize) {
@@ -405,8 +412,9 @@ static void usbIsoThreadMain() {
         }
     };
 
-    if (g_mode == 0 || g_mode == 2) submitIsoEp(g_epDepth, g_pktDepth);
-    if (g_mode == 1 || g_mode == 2) submitIsoEp(g_epIr, g_pktIr);
+    // Mode tunggal: hanya buka endpoint yang dipilih (IR=0x81 atau Depth=0x82) agar ringan & stabil
+    if (g_mode == 0) submitIsoEp(g_epDepth, g_pktDepth);
+    else submitIsoEp(g_epIr, g_pktIr);
     g_statActiveUrbs.store(inFlightCount);
 
     auto markReaped = [&](usbdevfs_urb* reapedUrb) {
@@ -423,7 +431,6 @@ static void usbIsoThreadMain() {
     };
 
     auto lastStatTick = std::chrono::steady_clock::now();
-    auto tdmPhaseTick = std::chrono::steady_clock::now();
     long long lastRecoveryMs = nowMs();
 
     while (g_running.load()) {
@@ -462,9 +469,9 @@ static void usbIsoThreadMain() {
         auto now = std::chrono::steady_clock::now();
         long long tNow = nowMs();
 
-        // P2: Watchdog auto-recovery jika 0 paket valid masuk selama >= 2.5 detik (maks 2x jika EP0 error)
+        // Watchdog auto-recovery jika 0 paket valid masuk selama >= 2.5 detik (maks 2x jika EP0 error)
         if (tNow - g_lastValidPktMs >= 2500 && tNow - lastRecoveryMs >= 2500) {
-            if (g_statRegErrors.load() >= 6 && g_statRecoveries.load() >= 2) {
+            if (g_statRegErrors.load() >= 4 && g_statRecoveries.load() >= 1) {
                 lastRecoveryMs = tNow;
             } else {
                 lastRecoveryMs = tNow;
@@ -477,38 +484,13 @@ static void usbIsoThreadMain() {
                 usleep(50000);
                 g_depthAsm.reset();
                 g_irAsm.reset();
-                if (g_mode == 0 || (g_mode == 2 && g_tdmPhase == 0)) {
+                if (g_mode == 0) {
                     ps1080WriteReg(g_fd, 0x0006, 0x0002, logRec);
                     ps1080WriteReg(g_fd, 0x0017, 0x0000, logRec);
                 } else {
                     ps1080WriteReg(g_fd, 0x0005, 0x0003, logRec);
                     ps1080WriteReg(g_fd, 0x0047, 0x0000, logRec);
                 }
-                tdmPhaseTick = now;
-            }
-        }
-
-        // TDM Dual Depth + IR: beri waktu cukup (hingga 750ms) agar frame utuh (220/150 paket) selesai sebelum switch
-        if (g_mode == 2 && g_running.load()) {
-            auto phaseMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - tdmPhaseTick).count();
-            if (g_tdmGotFrame || phaseMs >= 750) {
-                if (g_tdmPhase == 0) {
-                    ps1080WriteReg(g_fd, 0x0006, 0x0000, false); // Depth OFF
-                    usleep(15000);
-                    ps1080WriteReg(g_fd, 0x0005, 0x0003, false); // IR ON
-                    ps1080WriteReg(g_fd, 0x0047, 0x0000, false);
-                    g_irAsm.reset();
-                    g_tdmPhase = 1;
-                } else {
-                    ps1080WriteReg(g_fd, 0x0005, 0x0000, false); // IR OFF
-                    usleep(15000);
-                    ps1080WriteReg(g_fd, 0x0006, 0x0002, false); // Depth ON
-                    ps1080WriteReg(g_fd, 0x0017, 0x0000, false);
-                    g_depthAsm.reset();
-                    g_tdmPhase = 0;
-                }
-                g_tdmGotFrame = false;
-                tdmPhaseTick = now;
             }
         }
 
@@ -632,11 +614,45 @@ Java_com_kinectviewer_otg_MainActivity_nativeStartKinect(
     // Jeda 100ms setelah klaim/set interface sebelum mengirim perintah register PS1080 pertama
     usleep(100000);
 
-    // Uji perintah pertama; jika EP0 macet (ETIMEDOUT 110 / EPIPE 32), jalankan USBDEVFS_RESET 1x
-    int firstErr = 0;
-    if (ps1080WriteReg(g_fd, 0x0005, 0x0000, true, &firstErr) < 0 &&
-        (firstErr == ETIMEDOUT || firstErr == EPIPE)) {
-        appendInitLog("EP0 timeout/stall -> mencoba USBDEVFS_RESET port USB...");
+    auto runRegInitSeq = [&]() -> int {
+        int lastErr = 0;
+        auto step = [&](uint16_t reg, uint16_t val) -> bool {
+            int e = 0;
+            if (ps1080WriteReg(g_fd, reg, val, true, &e) < 0) {
+                lastErr = e;
+                return false;
+            }
+            return true;
+        };
+
+        if (!step(0x0005, 0x0000)) return lastErr ? lastErr : -1;
+        if (!step(0x0006, 0x0000)) return lastErr ? lastErr : -1;
+        usleep(50000);
+
+        if (g_mode == 0) {
+            if (!step(0x0105, 0x0000)) return lastErr ? lastErr : -1; // Mirror Depth off
+            if (!step(0x0012, 0x0003)) return lastErr ? lastErr : -1; // 11-bit packed depth
+            if (!step(0x0013, 0x0001)) return lastErr ? lastErr : -1; // 640x480
+            if (!step(0x0014, 0x001E)) return lastErr ? lastErr : -1; // 30 fps
+            if (!step(0x0015, 0x0000)) return lastErr ? lastErr : -1;
+            if (!step(0x0016, 0x0000)) return lastErr ? lastErr : -1;
+            if (!step(0x0006, 0x0002)) return lastErr ? lastErr : -1; // Depth ON -> laser proyektor IR
+            if (!step(0x0017, 0x0000)) return lastErr ? lastErr : -1; // Finalisasi Depth
+        } else {
+            if (!step(0x0106, 0x0000)) return lastErr ? lastErr : -1; // Mirror IR off
+            if (!step(0x000C, 0x0000)) return lastErr ? lastErr : -1; // Format 8-bit raw/Bayer
+            if (!step(0x000D, 0x0001)) return lastErr ? lastErr : -1; // Resolusi 640x488
+            if (!step(0x000E, 0x001E)) return lastErr ? lastErr : -1; // 30 fps
+            if (!step(0x0019, 0x0000)) return lastErr ? lastErr : -1; // IR 8-bit
+            if (!step(0x0005, 0x0003)) return lastErr ? lastErr : -1; // Video/IR Stream ON
+            if (!step(0x0047, 0x0000)) return lastErr ? lastErr : -1; // Finalisasi CMOS IR
+        }
+        return 0;
+    };
+
+    int seqRes = runRegInitSeq();
+    if (seqRes != 0) {
+        appendInitLog("Gagal di tengah urutan register -> coba USBDEVFS_RESET & ulangi dari awal...");
         int rstRc = ioctl(g_fd, USBDEVFS_RESET, 0);
         int rstErr = (rstRc < 0) ? errno : 0;
         usleep(350000);
@@ -653,42 +669,10 @@ Java_com_kinectviewer_otg_MainActivity_nativeStartKinect(
             ioctl(g_fd, USBDEVFS_SETINTERFACE, &setIf);
         }
         usleep(100000);
-        int retryErr = 0;
-        if (ps1080WriteReg(g_fd, 0x0005, 0x0000, true, &retryErr) < 0 && retryErr == ETIMEDOUT) {
-            appendInitLog("DIAGNOSIS: PS1080 EP0 tetap ETIMEDOUT(110). Lepas adaptor 12V Kinect + OTG lalu pasang ulang.");
+        int retryRes = runRegInitSeq();
+        if (retryRes != 0) {
+            appendInitLog("DIAGNOSIS: PS1080 EP0 tetap error (EPROTO/ETIMEDOUT) pasca-reset. Cabut-pasang adaptor 12V Kinect & kabel OTG.");
         }
-    }
-
-    ps1080WriteReg(g_fd, 0x0006, 0x0000);
-    usleep(50000);
-
-    if (g_mode == 0 || g_mode == 2) {
-        ps1080WriteReg(g_fd, 0x0105, 0x0000); // Mirror Depth off
-        ps1080WriteReg(g_fd, 0x0006, 0x0000); // Pastikan Depth OFF
-        ps1080WriteReg(g_fd, 0x0012, 0x0003); // 11-bit packed depth
-        ps1080WriteReg(g_fd, 0x0013, 0x0001); // 640x480
-        ps1080WriteReg(g_fd, 0x0014, 0x001E); // 30 fps
-        ps1080WriteReg(g_fd, 0x0015, 0x0000);
-        ps1080WriteReg(g_fd, 0x0016, 0x0000);
-    }
-
-    if (g_mode == 1 || g_mode == 2) {
-        ps1080WriteReg(g_fd, 0x0106, 0x0000); // Mirror IR off
-        ps1080WriteReg(g_fd, 0x0005, 0x0000); // Pastikan Video/IR OFF
-        ps1080WriteReg(g_fd, 0x000C, 0x0000); // Format 8-bit raw/Bayer
-        ps1080WriteReg(g_fd, 0x000D, 0x0001); // Resolusi 640x488
-        ps1080WriteReg(g_fd, 0x000E, 0x001E); // 30 fps
-        ps1080WriteReg(g_fd, 0x0019, 0x0000); // IR 8-bit
-    }
-
-    if (g_mode == 0 || g_mode == 2) {
-        g_tdmPhase = 0;
-        ps1080WriteReg(g_fd, 0x0006, 0x0002); // Depth ON -> nyalakan proyektor laser IR
-        ps1080WriteReg(g_fd, 0x0017, 0x0000); // Finalisasi stream Depth (wajib sesudah 0x0006<=2)
-    } else if (g_mode == 1) {
-        g_tdmPhase = 1;
-        ps1080WriteReg(g_fd, 0x0005, 0x0003); // Video/IR Stream ON
-        ps1080WriteReg(g_fd, 0x0047, 0x0000); // Finalisasi CMOS Video/IR (sesuai libfreenect)
     }
 
     // Jeda 50ms agar firmware menyalakan CMOS/endpoint sebelum pembacaan URB dimulai
@@ -709,12 +693,12 @@ Java_com_kinectviewer_otg_MainActivity_nativePollFrames(
     bool copyIr = false;
     {
         std::lock_guard<std::mutex> lock(g_frameMutex);
-        if (allowDepth && g_depthReady && (g_mode == 0 || g_mode == 2)) {
+        if (allowDepth && g_depthReady && g_mode == 0) {
             std::memcpy(g_depthScratch, g_depthReadyBuf, DEPTH_PACKED_SIZE);
             g_depthReady = false;
             copyDepth = true;
         }
-        if (allowIr && g_irReady && (g_mode == 1 || g_mode == 2)) {
+        if (allowIr && g_irReady && g_mode == 1) {
             std::memcpy(g_irScratch, g_irReadyBuf, PIXELS);
             g_irReady = false;
             copyIr = true;
