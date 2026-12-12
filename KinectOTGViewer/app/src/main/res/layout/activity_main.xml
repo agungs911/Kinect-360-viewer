@@ -31,11 +31,11 @@
             android:text="Depth" />
 
         <Button
-            android:id="@+id/btnModeIr"
+            android:id="@+id/btnModeFrontCam"
             android:layout_width="wrap_content"
             android:layout_height="40dp"
             android:layout_marginEnd="6dp"
-            android:text="IR" />
+            android:text="Kamera Depan" />
 
         <Button
             android:id="@+id/btnToggleLog"
@@ -66,11 +66,11 @@
             android:scaleType="fitCenter" />
 
         <ImageView
-            android:id="@+id/irImageView"
+            android:id="@+id/frontCamImageView"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:background="#0E131D"
-            android:contentDescription="Kinect Infrared Stream"
+            android:contentDescription="Kamera Internal Depan"
             android:scaleType="fitCenter" />
     </FrameLayout>
 
