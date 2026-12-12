@@ -1,5 +1,6 @@
 package com.kinectviewer.otg
 
+import android.Manifest
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -7,17 +8,30 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
+import android.media.Image
+import android.media.ImageReader
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.view.Surface
 import android.view.View
 import android.widget.Button
 import android.widget.ImageView
@@ -25,6 +39,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
@@ -41,6 +57,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val ACTION_USB_PERMISSION = "com.kinectviewer.otg.USB_PERMISSION"
+        private const val CAMERA_PERMISSION_CODE = 1001
         private const val KINECT_VID = 0x045E
         private val KINECT_CAMERA_PIDS = setOf(0x02AE, 0x02BF, 0x02C2)
         // Motor (0x02B0) sengaja diabaikan agar daya OTG hemat & tidak butuh izin interface tambahan
@@ -51,14 +68,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private lateinit var usbManager: UsbManager
+    private lateinit var cameraManager: CameraManager
     private lateinit var depthView: ImageView
-    private lateinit var irView: ImageView
+    private lateinit var frontCamView: ImageView
     private lateinit var statusText: TextView
     private lateinit var initLogText: TextView
     private lateinit var initLogScroll: ScrollView
     private lateinit var initLogContainer: View
     private lateinit var btnDepth: Button
-    private lateinit var btnIr: Button
+    private lateinit var btnFrontCam: Button
     private lateinit var btnToggleLog: Button
 
     private val usbExecutor = Executors.newSingleThreadExecutor()
@@ -73,11 +91,11 @@ class MainActivity : AppCompatActivity() {
     private var pollThread: Thread? = null
     private val isStreaming = AtomicBoolean(false)
     private val depthUiPending = AtomicBoolean(false)
-    private val irUiPending = AtomicBoolean(false)
+    private val frontUiPending = AtomicBoolean(false)
     private val isVisionBusy = AtomicBoolean(false)
     private var lastVisionMs = 0L
     @Volatile
-    private var streamMode = 1 // 0 = Depth 11-bit, 1 = IR 8-bit (mode tunggal ringan)
+    private var streamMode = 0 // 0 = Depth 11-bit (Kinect Laser), 1 = Kamera Internal Depan
 
     @Volatile
     private var activeAltSetting = 1
@@ -96,15 +114,30 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var lastShownLog = ""
 
+    private val frontCamActive = AtomicBoolean(false)
+    private var frontCamThread: HandlerThread? = null
+    private var frontCamHandler: Handler? = null
+    private var cameraDevice: CameraDevice? = null
+    private var cameraSession: CameraCaptureSession? = null
+    private var imageReader: ImageReader? = null
+    private var frontSensorOrientation = 270
+    private var frontCamW = 640
+    private var frontCamH = 480
+    private var frontYuvPixels = IntArray(640 * 480)
+    private var frontRawBitmap: Bitmap? = null
+    private var frontFpsFrames = 0
+    private var frontFpsWindowMs = 0L
+    private var frontFpsValue = 0
+
     private val depthBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
-    private val irBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
-    private val irOverlayBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
+    private val frontCleanBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
+    private val frontOverlayBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
     private val visionWorkBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
-    private val irOverlayCanvas = Canvas(irOverlayBitmap)
+    private val frontCleanCanvas = Canvas(frontCleanBitmap)
+    private val frontOverlayCanvas = Canvas(frontOverlayBitmap)
     private val visionWorkCanvas = Canvas(visionWorkBitmap)
 
     private val depthRgba = ByteBuffer.allocateDirect(640 * 480 * 4)
-    private val irRgba = ByteBuffer.allocateDirect(640 * 480 * 4)
     private val statsOut = IntArray(12)
 
     private data class OverlaySnapshot(
@@ -161,12 +194,7 @@ class MainActivity : AppCompatActivity() {
         epIrPktSize: Int,
         javaAltSelected: Boolean
     ): Int
-    private external fun nativePollFrames(
-        depthOut: ByteBuffer,
-        irOut: ByteBuffer,
-        allowDepth: Boolean,
-        allowIr: Boolean
-    ): Int
+    private external fun nativePollDepth(depthOut: ByteBuffer, allowDepth: Boolean): Int
     private external fun nativeGetStats(out: IntArray)
     private external fun nativeGetInitLog(): String
     private external fun nativeStopKinect()
@@ -182,7 +210,9 @@ class MainActivity : AppCompatActivity() {
                     intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
                 }
                 if (granted && device != null) {
-                    openKinectDevice(device)
+                    if (streamMode == 0) {
+                        openKinectDevice(device)
+                    }
                 } else {
                     statusText.text = "Izin USB OTG ditolak oleh pengguna"
                 }
@@ -196,7 +226,9 @@ class MainActivity : AppCompatActivity() {
                 // Abaikan event detach dari sub-perangkat lain (mis. motor 0x02b0 / audio 0x02ad)
                 if (detached == null || activeDeviceId == -1 || detached.deviceId == activeDeviceId) {
                     stopStream(closeConnection = true)
-                    statusText.text = "Sensor Kinect dilepas dari port USB OTG"
+                    if (streamMode == 0) {
+                        statusText.text = "Sensor Kinect dilepas dari port USB OTG"
+                    }
                 }
             }
         }
@@ -207,22 +239,30 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
+        cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         depthView = findViewById(R.id.depthImageView)
-        irView = findViewById(R.id.irImageView)
+        frontCamView = findViewById(R.id.frontCamImageView)
         statusText = findViewById(R.id.statusText)
         initLogText = findViewById(R.id.initLogText)
         initLogScroll = findViewById(R.id.initLogScroll)
         initLogContainer = findViewById(R.id.initLogContainer)
         btnDepth = findViewById(R.id.btnModeDepth)
-        btnIr = findViewById(R.id.btnModeIr)
+        btnFrontCam = findViewById(R.id.btnModeFrontCam)
         btnToggleLog = findViewById(R.id.btnToggleLog)
 
         depthView.setImageBitmap(depthBitmap)
-        irView.setImageBitmap(irOverlayBitmap)
+        frontCamView.setImageBitmap(frontOverlayBitmap)
 
-        findViewById<Button>(R.id.btnConnect).setOnClickListener { scanAndRequestKinect() }
+        findViewById<Button>(R.id.btnConnect).setOnClickListener {
+            if (streamMode != 0) {
+                streamMode = 0
+                stopFrontCamera()
+                updateViewVisibility()
+            }
+            scanAndRequestKinect()
+        }
         btnDepth.setOnClickListener { switchMode(0) }
-        btnIr.setOnClickListener { switchMode(1) }
+        btnFrontCam.setOnClickListener { switchMode(1) }
         btnToggleLog.setOnClickListener {
             initLogContainer.visibility = if (initLogContainer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         }
@@ -243,21 +283,66 @@ class MainActivity : AppCompatActivity() {
             registerReceiver(usbReceiver, filter)
         }
 
-        scanAndRequestKinect()
+        if (streamMode == 0) {
+            scanAndRequestKinect()
+        } else {
+            startFrontCameraWithPermission()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (usbConnection == null) {
+        if (streamMode == 0 && usbConnection == null) {
             scanAndRequestKinect()
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (streamMode == 1) {
+            stopFrontCamera()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (streamMode == 1 && !frontCamActive.get() &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        ) {
+            startFrontCamera()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == CAMERA_PERMISSION_CODE) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                if (streamMode == 1) startFrontCamera()
+            } else {
+                statusText.text = "Izin kamera internal depan ditolak"
+            }
+        }
+    }
+
     private fun switchMode(newMode: Int) {
-        if (streamMode == newMode && isStreaming.get()) return
+        if (newMode == 0 && streamMode == 0 && isStreaming.get()) return
+        if (newMode == 1 && streamMode == 1 && frontCamActive.get()) return
+
         streamMode = newMode
         updateViewVisibility()
+
+        if (newMode == 1) {
+            stopStream(closeConnection = false)
+            startFrontCameraWithPermission()
+            return
+        }
+
+        stopFrontCamera()
         val conn = usbConnection
         if (conn == null) {
             scanAndRequestKinect()
@@ -265,22 +350,22 @@ class MainActivity : AppCompatActivity() {
         }
         val gen = sessionGen.incrementAndGet()
         isStreaming.set(false)
-        statusText.text = "Mengalihkan mode ke ${modeName(newMode)}..."
+        statusText.text = "Mengalihkan ke Depth 11-bit (Kinect Laser)..."
         usbExecutor.execute {
             stopStreamSync(closeConnection = false)
-            if (sessionGen.get() == gen && usbConnection === conn) {
-                startNativeSessionBg(conn, newMode, gen)
+            if (sessionGen.get() == gen && usbConnection === conn && streamMode == 0) {
+                startNativeSessionBg(conn, 0, gen)
             }
         }
     }
 
-    private fun modeName(mode: Int): String = if (mode == 0) "Depth 11-bit" else "IR 8-bit"
+    private fun modeName(mode: Int): String = if (mode == 0) "Depth 11-bit" else "Kamera Depan"
 
     private fun updateViewVisibility() {
         depthView.visibility = if (streamMode == 0) View.VISIBLE else View.GONE
-        irView.visibility = if (streamMode == 1) View.VISIBLE else View.GONE
+        frontCamView.visibility = if (streamMode == 1) View.VISIBLE else View.GONE
         btnDepth.alpha = if (streamMode == 0) 1.0f else 0.55f
-        btnIr.alpha = if (streamMode == 1) 1.0f else 0.55f
+        btnFrontCam.alpha = if (streamMode == 1) 1.0f else 0.55f
     }
 
     private fun decodeIsoMaxPacketSize(rawMax: Int): Int {
@@ -447,14 +532,17 @@ class MainActivity : AppCompatActivity() {
         }
         if (rc != 0) {
             runOnUiThread {
-                statusText.text = "Inisialisasi PS1080 gagal (kode $rc)"
+                statusText.text = when (rc) {
+                    -110 -> "PS1080 tidak merespons (ETIMEDOUT 110): cabut adaptor 12V & OTG 5 detik lalu pasang lagi"
+                    -19, -9 -> "Koneksi USB OTG terputus (ENODEV): periksa kabel OTG / pakai Hub OTG berdaya"
+                    else -> "Inisialisasi PS1080 gagal (kode $rc)"
+                }
                 refreshInitLogUi()
             }
             return
         }
 
         depthUiPending.set(false)
-        irUiPending.set(false)
         latestOverlay = OverlaySnapshot()
         isStreaming.set(true)
 
@@ -468,8 +556,7 @@ class MainActivity : AppCompatActivity() {
             var lastStatTime = System.currentTimeMillis()
             while (isStreaming.get() && sessionGen.get() == gen) {
                 val allowDepth = !depthUiPending.get()
-                val allowIr = !irUiPending.get()
-                val updated = nativePollFrames(depthRgba, irRgba, allowDepth, allowIr)
+                val updated = nativePollDepth(depthRgba, allowDepth)
 
                 if ((updated and 1) != 0) {
                     depthUiPending.set(true)
@@ -484,32 +571,12 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                if ((updated and 2) != 0) {
-                    irUiPending.set(true)
-                    runOnUiThread {
-                        try {
-                            irRgba.rewind()
-                            irBitmap.copyPixelsFromBuffer(irRgba)
-                            renderIrWithCachedOverlay()
-                            val nowVision = System.currentTimeMillis()
-                            if (nowVision - lastVisionMs >= 110L) {
-                                lastVisionMs = nowVision
-                                triggerAsyncVision()
-                            }
-                        } finally {
-                            irUiPending.set(false)
-                        }
-                    }
-                }
-
                 val now = System.currentTimeMillis()
                 if (now - lastStatTime >= 1000) {
                     lastStatTime = now
                     nativeGetStats(statsOut)
                     val dFps = statsOut[0]
-                    val iFps = statsOut[1]
                     val dPkt = statsOut[2]
-                    val iPkt = statsOut[3]
                     val dropFrames = statsOut[4]
                     val isoErr = statsOut[5]
                     val lastFlag = statsOut[6]
@@ -519,8 +586,8 @@ class MainActivity : AppCompatActivity() {
                     val recCount = statsOut[10]
                     val verifiedAlt = statsOut[11]
                     runOnUiThread {
-                        if (isStreaming.get() && sessionGen.get() == gen) {
-                            statusText.text = "$modeLabel · Alt:${verifiedAlt} · D:${dFps}fps(${dPkt}p) IR:${iFps}fps(${iPkt}p) · ${lastLen}B Drop:${dropFrames} Err:${isoErr} Reg:${regErr} Rec:${recCount} URB:${activeUrbs} Fl:${lastFlag.toString(16)}"
+                        if (isStreaming.get() && sessionGen.get() == gen && streamMode == 0) {
+                            statusText.text = "Depth · Alt:${verifiedAlt} · ${dFps}fps(${dPkt}p) · ${lastLen}B Drop:${dropFrames} Err:${isoErr} Reg:${regErr} Rec:${recCount} URB:${activeUrbs} Fl:${lastFlag.toString(16)}"
                             refreshInitLogUi()
                         }
                     }
@@ -533,24 +600,286 @@ class MainActivity : AppCompatActivity() {
         }.apply { start() }
     }
 
-    private fun renderIrWithCachedOverlay() {
-        irOverlayCanvas.drawBitmap(irBitmap, 0f, 0f, null)
+    private fun startFrontCameraWithPermission() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            startFrontCamera()
+        } else {
+            statusText.text = "Meminta izin kamera internal depan..."
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), CAMERA_PERMISSION_CODE)
+        }
+    }
+
+    private fun startFrontCamera() {
+        if (frontCamActive.get()) return
+        stopFrontCamera()
+
+        try {
+            var chosenId: String? = null
+            for (id in cameraManager.cameraIdList) {
+                val chars = cameraManager.getCameraCharacteristics(id)
+                if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT) {
+                    chosenId = id
+                    break
+                }
+            }
+            if (chosenId == null) {
+                chosenId = cameraManager.cameraIdList.firstOrNull()
+            }
+            if (chosenId == null) {
+                statusText.text = "Kamera internal depan tidak ditemukan pada perangkat ini"
+                return
+            }
+
+            val chars = cameraManager.getCameraCharacteristics(chosenId)
+            frontSensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = map?.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray()
+            val bestSize = sizes.minByOrNull { s ->
+                val targetDiff = kotlin.math.abs(s.width - 640) + kotlin.math.abs(s.height - 480)
+                if (s.width >= 320 && s.height >= 240) targetDiff else targetDiff + 10000
+            }
+            frontCamW = bestSize?.width ?: 640
+            frontCamH = bestSize?.height ?: 480
+            if (frontYuvPixels.size != frontCamW * frontCamH) {
+                frontYuvPixels = IntArray(frontCamW * frontCamH)
+            }
+            frontRawBitmap = Bitmap.createBitmap(frontCamW, frontCamH, Bitmap.Config.ARGB_8888)
+            frontFpsFrames = 0
+            frontFpsWindowMs = System.currentTimeMillis()
+            frontFpsValue = 0
+            latestOverlay = OverlaySnapshot()
+
+            val thread = HandlerThread("FrontCamThread").apply { start() }
+            frontCamThread = thread
+            val handler = Handler(thread.looper)
+            frontCamHandler = handler
+
+            val reader = ImageReader.newInstance(frontCamW, frontCamH, ImageFormat.YUV_420_888, 2)
+            imageReader = reader
+            reader.setOnImageAvailableListener({ r ->
+                val img = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
+                try {
+                    if (!frontCamActive.get() || streamMode != 1) return@setOnImageAvailableListener
+                    processFrontImage(img)
+                } finally {
+                    img.close()
+                }
+            }, handler)
+
+            frontCamActive.set(true)
+            statusText.text = "Membuka Kamera Depan (${frontCamW}x${frontCamH})..."
+
+            cameraManager.openCamera(chosenId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    if (!frontCamActive.get() || streamMode != 1) {
+                        camera.close()
+                        return
+                    }
+                    cameraDevice = camera
+                    try {
+                        val surface = reader.surface
+                        val reqBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                            addTarget(surface)
+                            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                        }
+                        @Suppress("DEPRECATION")
+                        camera.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(session: CameraCaptureSession) {
+                                if (!frontCamActive.get() || streamMode != 1) {
+                                    session.close()
+                                    return
+                                }
+                                cameraSession = session
+                                try {
+                                    session.setRepeatingRequest(reqBuilder.build(), null, handler)
+                                    runOnUiThread {
+                                        if (streamMode == 1 && frontCamActive.get()) {
+                                            statusText.text = "Kamera Depan Aktif · ${frontCamW}x${frontCamH}"
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    runOnUiThread { statusText.text = "Gagal memulai stream kamera depan: ${e.message}" }
+                                }
+                            }
+
+                            override fun onConfigureFailed(session: CameraCaptureSession) {
+                                runOnUiThread { statusText.text = "Konfigurasi sesi Kamera Depan gagal" }
+                            }
+                        }, handler)
+                    } catch (e: Exception) {
+                        runOnUiThread { statusText.text = "Gagal membuat capture kamera depan: ${e.message}" }
+                    }
+                }
+
+                override fun onDisconnected(camera: CameraDevice) {
+                    camera.close()
+                    if (cameraDevice === camera) cameraDevice = null
+                    frontCamActive.set(false)
+                }
+
+                override fun onError(camera: CameraDevice, error: Int) {
+                    camera.close()
+                    if (cameraDevice === camera) cameraDevice = null
+                    frontCamActive.set(false)
+                    runOnUiThread { statusText.text = "Kamera Depan error (kode $error)" }
+                }
+            }, handler)
+        } catch (se: SecurityException) {
+            frontCamActive.set(false)
+            statusText.text = "Izin kamera depan diperlukan"
+        } catch (e: Exception) {
+            frontCamActive.set(false)
+            statusText.text = "Gagal membuka Kamera Depan: ${e.message}"
+        }
+    }
+
+    private fun stopFrontCamera() {
+        frontCamActive.set(false)
+        try {
+            cameraSession?.close()
+        } catch (_: Exception) {
+        }
+        cameraSession = null
+        try {
+            cameraDevice?.close()
+        } catch (_: Exception) {
+        }
+        cameraDevice = null
+        try {
+            imageReader?.close()
+        } catch (_: Exception) {
+        }
+        imageReader = null
+        frontCamThread?.quitSafely()
+        try {
+            frontCamThread?.join(400)
+        } catch (_: InterruptedException) {
+        }
+        frontCamThread = null
+        frontCamHandler = null
+    }
+
+    private fun yuv420ToArgb(image: Image, outPixels: IntArray) {
+        val w = image.width
+        val h = image.height
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+
+        val yBuf = yPlane.buffer
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+
+        val yRowStride = yPlane.rowStride
+        val yPixelStride = yPlane.pixelStride
+        val uRowStride = uPlane.rowStride
+        val uPixelStride = uPlane.pixelStride
+        val vRowStride = vPlane.rowStride
+        val vPixelStride = vPlane.pixelStride
+
+        var idx = 0
+        for (y in 0 until h) {
+            val yRow = y * yRowStride
+            val uvRowU = (y shr 1) * uRowStride
+            val uvRowV = (y shr 1) * vRowStride
+            for (x in 0 until w) {
+                val yVal = (yBuf.get(yRow + x * yPixelStride).toInt() and 0xFF) - 16
+                val uvCol = x shr 1
+                val uVal = (uBuf.get(uvRowU + uvCol * uPixelStride).toInt() and 0xFF) - 128
+                val vVal = (vBuf.get(uvRowV + uvCol * vPixelStride).toInt() and 0xFF) - 128
+
+                val y1192 = if (yVal < 0) 0 else 1192 * yVal
+                var r = (y1192 + 1634 * vVal) shr 10
+                var g = (y1192 - 833 * vVal - 400 * uVal) shr 10
+                var b = (y1192 + 2066 * uVal) shr 10
+
+                if (r < 0) r = 0 else if (r > 255) r = 255
+                if (g < 0) g = 0 else if (g > 255) g = 255
+                if (b < 0) b = 0 else if (b > 255) b = 255
+
+                outPixels[idx++] = 0xFF000000.toInt() or (r shl 16) or (g shl 8) or b
+            }
+        }
+    }
+
+    private fun processFrontImage(image: Image) {
+        val rawBmp = frontRawBitmap ?: return
+        if (image.width != frontCamW || image.height != frontCamH) return
+        yuv420ToArgb(image, frontYuvPixels)
+        rawBmp.setPixels(frontYuvPixels, 0, frontCamW, 0, 0, frontCamW, frontCamH)
+
+        frontFpsFrames++
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - frontFpsWindowMs >= 1000L) {
+            frontFpsValue = frontFpsFrames
+            frontFpsFrames = 0
+            frontFpsWindowMs = nowMs
+            val snap = latestOverlay
+            runOnUiThread {
+                if (streamMode == 1 && frontCamActive.get()) {
+                    statusText.text = "Kamera Depan · ${frontFpsValue}fps · ${frontCamW}x${frontCamH} · Wajah:${snap.faces.size} Sendi:${snap.joints.size}"
+                }
+            }
+        }
+
+        if (!frontUiPending.compareAndSet(false, true)) return
+
+        @Suppress("DEPRECATION")
+        val displayRot = windowManager.defaultDisplay.rotation
+        val displayDeg = when (displayRot) {
+            Surface.ROTATION_0 -> 0
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val rotateDeg = (frontSensorOrientation + displayDeg) % 360
+        val rotW = if (rotateDeg == 90 || rotateDeg == 270) frontCamH.toFloat() else frontCamW.toFloat()
+        val rotH = if (rotateDeg == 90 || rotateDeg == 270) frontCamW.toFloat() else frontCamH.toFloat()
+        val scale = minOf(640f / rotW, 480f / rotH)
+
+        val matrix = Matrix()
+        matrix.postTranslate(-frontCamW / 2f, -frontCamH / 2f)
+        matrix.postRotate(rotateDeg.toFloat())
+        matrix.postScale(-scale, scale)
+        matrix.postTranslate(320f, 240f)
+
+        runOnUiThread {
+            try {
+                if (streamMode == 1 && frontCamActive.get()) {
+                    frontCleanCanvas.drawColor(Color.rgb(14, 19, 29))
+                    frontCleanCanvas.drawBitmap(rawBmp, matrix, null)
+                    renderFrontWithCachedOverlay()
+                    val nowVision = System.currentTimeMillis()
+                    if (nowVision - lastVisionMs >= 110L) {
+                        lastVisionMs = nowVision
+                        triggerAsyncVision()
+                    }
+                }
+            } finally {
+                frontUiPending.set(false)
+            }
+        }
+    }
+
+    private fun renderFrontWithCachedOverlay() {
+        frontOverlayCanvas.drawBitmap(frontCleanBitmap, 0f, 0f, null)
         val snap = latestOverlay
         for (seg in snap.bones) {
-            irOverlayCanvas.drawLine(seg[0], seg[1], seg[2], seg[3], bonePaint)
+            frontOverlayCanvas.drawLine(seg[0], seg[1], seg[2], seg[3], bonePaint)
         }
         for (pt in snap.joints) {
-            irOverlayCanvas.drawCircle(pt[0], pt[1], 4.5f, jointPaint)
+            frontOverlayCanvas.drawCircle(pt[0], pt[1], 4.5f, jointPaint)
         }
         for (rect in snap.faces) {
-            irOverlayCanvas.drawRect(rect, facePaint)
+            frontOverlayCanvas.drawRect(rect, facePaint)
         }
-        irView.invalidate()
+        frontCamView.invalidate()
     }
 
     private fun triggerAsyncVision() {
         if (!isVisionBusy.compareAndSet(false, true)) return
-        visionWorkCanvas.drawBitmap(irBitmap, 0f, 0f, null)
+        visionWorkCanvas.drawBitmap(frontCleanBitmap, 0f, 0f, null)
         val image = InputImage.fromBitmap(visionWorkBitmap, 0)
         poseDetector.process(image).addOnSuccessListener { pose ->
             faceDetector.process(image).addOnSuccessListener { faces ->
@@ -617,6 +946,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopFrontCamera()
         sessionGen.incrementAndGet()
         isStreaming.set(false)
         usbExecutor.execute { stopStreamSync(closeConnection = true) }
