@@ -38,13 +38,6 @@
             android:text="IR" />
 
         <Button
-            android:id="@+id/btnModeBoth"
-            android:layout_width="wrap_content"
-            android:layout_height="40dp"
-            android:layout_marginEnd="6dp"
-            android:text="Dual" />
-
-        <Button
             android:id="@+id/btnToggleLog"
             android:layout_width="wrap_content"
             android:layout_height="40dp"
@@ -58,31 +51,28 @@
             android:text="Hubungkan USB" />
     </LinearLayout>
 
-    <LinearLayout
+    <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
-        android:orientation="horizontal">
+        android:background="#0E131D">
 
         <ImageView
             android:id="@+id/depthImageView"
-            android:layout_width="0dp"
+            android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:layout_marginEnd="6dp"
-            android:layout_weight="1"
             android:background="#0E131D"
             android:contentDescription="Kinect Depth Stream"
             android:scaleType="fitCenter" />
 
         <ImageView
             android:id="@+id/irImageView"
-            android:layout_width="0dp"
+            android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:layout_weight="1"
             android:background="#0E131D"
             android:contentDescription="Kinect Infrared Stream"
             android:scaleType="fitCenter" />
-    </LinearLayout>
+    </FrameLayout>
 
     <LinearLayout
         android:id="@+id/initLogContainer"
