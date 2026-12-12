@@ -66,6 +66,10 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var usbConnection: UsbDeviceConnection? = null
     @Volatile
+    private var claimedInterface: UsbInterface? = null
+    @Volatile
+    private var activeDeviceId: Int = -1
+    @Volatile
     private var pollThread: Thread? = null
     private val isStreaming = AtomicBoolean(false)
     private val depthUiPending = AtomicBoolean(false)
@@ -183,8 +187,17 @@ class MainActivity : AppCompatActivity() {
                     statusText.text = "Izin USB OTG ditolak oleh pengguna"
                 }
             } else if (intent.action == UsbManager.ACTION_USB_DEVICE_DETACHED) {
-                stopStream(closeConnection = true)
-                statusText.text = "Sensor Kinect dilepas dari port USB OTG"
+                val detached: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                }
+                // Abaikan event detach dari sub-perangkat lain (mis. motor 0x02b0 / audio 0x02ad)
+                if (detached == null || activeDeviceId == -1 || detached.deviceId == activeDeviceId) {
+                    stopStream(closeConnection = true)
+                    statusText.text = "Sensor Kinect dilepas dari port USB OTG"
+                }
             }
         }
     }
@@ -233,11 +246,23 @@ class MainActivity : AppCompatActivity() {
         scanAndRequestKinect()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (usbConnection == null) {
+            scanAndRequestKinect()
+        }
+    }
+
     private fun switchMode(newMode: Int) {
         if (streamMode == newMode && isStreaming.get()) return
         streamMode = newMode
         updateViewVisibility()
-        val conn = usbConnection ?: return
+        val conn = usbConnection
+        if (conn == null) {
+            scanAndRequestKinect()
+            return
+        }
         val gen = sessionGen.incrementAndGet()
         isStreaming.set(false)
         statusText.text = "Mengalihkan mode ke ${modeName(newMode)}..."
@@ -389,6 +414,8 @@ class MainActivity : AppCompatActivity() {
             }
 
             usbConnection = conn
+            claimedInterface = claimTarget
+            activeDeviceId = device.deviceId
             startNativeSessionBg(conn, streamMode, gen)
         }
     }
@@ -569,6 +596,12 @@ class MainActivity : AppCompatActivity() {
         pollThread = null
         nativeStopKinect()
         if (closeConnection) {
+            try {
+                claimedInterface?.let { usbConnection?.releaseInterface(it) }
+            } catch (_: Exception) {
+            }
+            claimedInterface = null
+            activeDeviceId = -1
             usbConnection?.close()
             usbConnection = null
         }
