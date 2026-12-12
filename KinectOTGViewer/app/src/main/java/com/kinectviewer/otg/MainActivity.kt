@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -29,8 +30,10 @@ import android.media.Image
 import android.media.ImageReader
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
+import android.provider.MediaStore
 import android.view.Surface
 import android.view.View
 import android.widget.Button
@@ -41,13 +44,19 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.pose.Pose
 import com.google.mlkit.vision.pose.PoseDetection
 import com.google.mlkit.vision.pose.PoseLandmark
 import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
+import java.io.File
 import java.nio.ByteBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,6 +67,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val ACTION_USB_PERMISSION = "com.kinectviewer.otg.USB_PERMISSION"
         private const val CAMERA_PERMISSION_CODE = 1001
+        private const val MAX_MOCAP_FRAMES = 5400
         private const val KINECT_VID = 0x045E
         private val KINECT_CAMERA_PIDS = setOf(0x02AE, 0x02BF, 0x02C2)
         // Motor (0x02B0) sengaja diabaikan agar daya OTG hemat & tidak butuh izin interface tambahan
@@ -72,12 +82,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var depthView: ImageView
     private lateinit var frontCamView: ImageView
     private lateinit var statusText: TextView
+    private lateinit var mocapStatusText: TextView
+    private lateinit var mocapRecBadge: TextView
     private lateinit var initLogText: TextView
     private lateinit var initLogScroll: ScrollView
     private lateinit var initLogContainer: View
     private lateinit var btnDepth: Button
     private lateinit var btnFrontCam: Button
-    private lateinit var btnToggleLog: Button
+    private lateinit var btnRecordMocap: Button
+    private lateinit var btnSaveMocap: Button
+    private lateinit var btnCopyMocap: Button
 
     private val usbExecutor = Executors.newSingleThreadExecutor()
     private val sessionGen = AtomicLong(0)
@@ -130,9 +144,11 @@ class MainActivity : AppCompatActivity() {
     private var frontFpsValue = 0
 
     private val depthBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
+    private val depthOverlayBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
     private val frontCleanBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
     private val frontOverlayBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
     private val visionWorkBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
+    private val depthOverlayCanvas = Canvas(depthOverlayBitmap)
     private val frontCleanCanvas = Canvas(frontCleanBitmap)
     private val frontOverlayCanvas = Canvas(frontOverlayBitmap)
     private val visionWorkCanvas = Canvas(visionWorkBitmap)
@@ -145,6 +161,27 @@ class MainActivity : AppCompatActivity() {
         val joints: List<FloatArray> = emptyList(),
         val faces: List<android.graphics.Rect> = emptyList()
     )
+
+    private data class MocapJoint(
+        val id: Int,
+        val name: String,
+        val x: Float,
+        val y: Float,
+        val z: Float,
+        val vis: Float
+    )
+
+    private data class MocapFrame(
+        val tMs: Long,
+        val mode: String,
+        val joints: List<MocapJoint>
+    )
+
+    private val isRecordingMocap = AtomicBoolean(false)
+    private val mocapLock = Any()
+    private val mocapFrames = ArrayList<MocapFrame>()
+    @Volatile
+    private var mocapStartMs = 0L
 
     @Volatile
     private var latestOverlay = OverlaySnapshot()
@@ -243,14 +280,18 @@ class MainActivity : AppCompatActivity() {
         depthView = findViewById(R.id.depthImageView)
         frontCamView = findViewById(R.id.frontCamImageView)
         statusText = findViewById(R.id.statusText)
+        mocapStatusText = findViewById(R.id.mocapStatusText)
+        mocapRecBadge = findViewById(R.id.mocapRecBadge)
         initLogText = findViewById(R.id.initLogText)
         initLogScroll = findViewById(R.id.initLogScroll)
         initLogContainer = findViewById(R.id.initLogContainer)
         btnDepth = findViewById(R.id.btnModeDepth)
         btnFrontCam = findViewById(R.id.btnModeFrontCam)
-        btnToggleLog = findViewById(R.id.btnToggleLog)
+        btnRecordMocap = findViewById(R.id.btnRecordMocap)
+        btnSaveMocap = findViewById(R.id.btnSaveMocap)
+        btnCopyMocap = findViewById(R.id.btnCopyMocap)
 
-        depthView.setImageBitmap(depthBitmap)
+        depthView.setImageBitmap(depthOverlayBitmap)
         frontCamView.setImageBitmap(frontOverlayBitmap)
 
         findViewById<Button>(R.id.btnConnect).setOnClickListener {
@@ -263,9 +304,9 @@ class MainActivity : AppCompatActivity() {
         }
         btnDepth.setOnClickListener { switchMode(0) }
         btnFrontCam.setOnClickListener { switchMode(1) }
-        btnToggleLog.setOnClickListener {
-            initLogContainer.visibility = if (initLogContainer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        }
+        btnRecordMocap.setOnClickListener { toggleMocapRecording() }
+        btnSaveMocap.setOnClickListener { saveAndShareMocap() }
+        btnCopyMocap.setOnClickListener { copyMocapJson() }
         findViewById<Button>(R.id.btnCopyLog).setOnClickListener {
             val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cb.setPrimaryClip(ClipData.newPlainText("KinectOTGLog", initLogText.text))
@@ -564,7 +605,12 @@ class MainActivity : AppCompatActivity() {
                         try {
                             depthRgba.rewind()
                             depthBitmap.copyPixelsFromBuffer(depthRgba)
-                            depthView.invalidate()
+                            renderDepthWithCachedOverlay()
+                            val nowVision = System.currentTimeMillis()
+                            if (nowVision - lastVisionMs >= 120L) {
+                                lastVisionMs = nowVision
+                                triggerAsyncVision(depthBitmap)
+                            }
                         } finally {
                             depthUiPending.set(false)
                         }
@@ -853,7 +899,7 @@ class MainActivity : AppCompatActivity() {
                     val nowVision = System.currentTimeMillis()
                     if (nowVision - lastVisionMs >= 110L) {
                         lastVisionMs = nowVision
-                        triggerAsyncVision()
+                        triggerAsyncVision(frontCleanBitmap)
                     }
                 }
             } finally {
@@ -862,26 +908,255 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderFrontWithCachedOverlay() {
-        frontOverlayCanvas.drawBitmap(frontCleanBitmap, 0f, 0f, null)
-        val snap = latestOverlay
+    private fun drawOverlayOnCanvas(canvas: Canvas, snap: OverlaySnapshot) {
         for (seg in snap.bones) {
-            frontOverlayCanvas.drawLine(seg[0], seg[1], seg[2], seg[3], bonePaint)
+            canvas.drawLine(seg[0], seg[1], seg[2], seg[3], bonePaint)
         }
         for (pt in snap.joints) {
-            frontOverlayCanvas.drawCircle(pt[0], pt[1], 4.5f, jointPaint)
+            canvas.drawCircle(pt[0], pt[1], 4.5f, jointPaint)
         }
         for (rect in snap.faces) {
-            frontOverlayCanvas.drawRect(rect, facePaint)
+            canvas.drawRect(rect, facePaint)
         }
+    }
+
+    private fun renderDepthWithCachedOverlay() {
+        depthOverlayCanvas.drawBitmap(depthBitmap, 0f, 0f, null)
+        drawOverlayOnCanvas(depthOverlayCanvas, latestOverlay)
+        depthView.invalidate()
+    }
+
+    private fun renderFrontWithCachedOverlay() {
+        frontOverlayCanvas.drawBitmap(frontCleanBitmap, 0f, 0f, null)
+        drawOverlayOnCanvas(frontOverlayCanvas, latestOverlay)
         frontCamView.invalidate()
     }
 
-    private fun triggerAsyncVision() {
+    private fun landmarkName(id: Int): String = when (id) {
+        PoseLandmark.NOSE -> "NOSE"
+        PoseLandmark.LEFT_EYE_INNER -> "LEFT_EYE_INNER"
+        PoseLandmark.LEFT_EYE -> "LEFT_EYE"
+        PoseLandmark.LEFT_EYE_OUTER -> "LEFT_EYE_OUTER"
+        PoseLandmark.RIGHT_EYE_INNER -> "RIGHT_EYE_INNER"
+        PoseLandmark.RIGHT_EYE -> "RIGHT_EYE"
+        PoseLandmark.RIGHT_EYE_OUTER -> "RIGHT_EYE_OUTER"
+        PoseLandmark.LEFT_EAR -> "LEFT_EAR"
+        PoseLandmark.RIGHT_EAR -> "RIGHT_EAR"
+        PoseLandmark.LEFT_MOUTH -> "LEFT_MOUTH"
+        PoseLandmark.RIGHT_MOUTH -> "RIGHT_MOUTH"
+        PoseLandmark.LEFT_SHOULDER -> "LEFT_SHOULDER"
+        PoseLandmark.RIGHT_SHOULDER -> "RIGHT_SHOULDER"
+        PoseLandmark.LEFT_ELBOW -> "LEFT_ELBOW"
+        PoseLandmark.RIGHT_ELBOW -> "RIGHT_ELBOW"
+        PoseLandmark.LEFT_WRIST -> "LEFT_WRIST"
+        PoseLandmark.RIGHT_WRIST -> "RIGHT_WRIST"
+        PoseLandmark.LEFT_PINKY -> "LEFT_PINKY"
+        PoseLandmark.RIGHT_PINKY -> "RIGHT_PINKY"
+        PoseLandmark.LEFT_INDEX -> "LEFT_INDEX"
+        PoseLandmark.RIGHT_INDEX -> "RIGHT_INDEX"
+        PoseLandmark.LEFT_THUMB -> "LEFT_THUMB"
+        PoseLandmark.RIGHT_THUMB -> "RIGHT_THUMB"
+        PoseLandmark.LEFT_HIP -> "LEFT_HIP"
+        PoseLandmark.RIGHT_HIP -> "RIGHT_HIP"
+        PoseLandmark.LEFT_KNEE -> "LEFT_KNEE"
+        PoseLandmark.RIGHT_KNEE -> "RIGHT_KNEE"
+        PoseLandmark.LEFT_ANKLE -> "LEFT_ANKLE"
+        PoseLandmark.RIGHT_ANKLE -> "RIGHT_ANKLE"
+        PoseLandmark.LEFT_HEEL -> "LEFT_HEEL"
+        PoseLandmark.RIGHT_HEEL -> "RIGHT_HEEL"
+        PoseLandmark.LEFT_FOOT_INDEX -> "LEFT_FOOT_INDEX"
+        PoseLandmark.RIGHT_FOOT_INDEX -> "RIGHT_FOOT_INDEX"
+        else -> "LANDMARK_$id"
+    }
+
+    private fun captureMocapFrameIfActive(pose: Pose) {
+        if (!isRecordingMocap.get()) return
+        val all = pose.allPoseLandmarks
+        if (all.isEmpty()) return
+
+        val mocapJoints = ArrayList<MocapJoint>(all.size)
+        for (lm in all) {
+            val p3 = lm.position3D
+            mocapJoints.add(
+                MocapJoint(
+                    id = lm.landmarkType,
+                    name = landmarkName(lm.landmarkType),
+                    x = p3.x,
+                    y = p3.y,
+                    z = p3.z,
+                    vis = lm.inFrameLikelihood
+                )
+            )
+        }
+
+        val now = System.currentTimeMillis()
+        val elapsedMs = (now - mocapStartMs).coerceAtLeast(0L)
+        val modeTag = if (streamMode == 0) "depth" else "front_camera"
+        var totalFrames: Int
+        var reachedCap = false
+        synchronized(mocapLock) {
+            if (mocapFrames.size < MAX_MOCAP_FRAMES) {
+                mocapFrames.add(MocapFrame(elapsedMs, modeTag, mocapJoints))
+            } else {
+                reachedCap = true
+            }
+            totalFrames = mocapFrames.size
+        }
+
+        if (reachedCap) {
+            isRecordingMocap.set(false)
+        }
+
+        val sec = elapsedMs / 1000L
+        val mm = sec / 60L
+        val ss = sec % 60L
+        val timeLabel = String.format(Locale.US, "%02d:%02d", mm, ss)
+        runOnUiThread {
+            if (reachedCap) {
+                btnRecordMocap.text = "● Rekam Mocap"
+                mocapRecBadge.visibility = View.GONE
+                mocapStatusText.text = "Batas $MAX_MOCAP_FRAMES frame tercapai · Siap Simpan / Share"
+            } else if (isRecordingMocap.get()) {
+                mocapRecBadge.text = "● REC $timeLabel ($totalFrames f)"
+                mocapStatusText.text = "Merekam tulang: $totalFrames frame ($timeLabel) · ${mocapJoints.size} sendi"
+            }
+        }
+    }
+
+    private fun toggleMocapRecording() {
+        if (isRecordingMocap.compareAndSet(true, false)) {
+            val count: Int
+            synchronized(mocapLock) { count = mocapFrames.size }
+            btnRecordMocap.text = "● Rekam Mocap"
+            mocapRecBadge.visibility = View.GONE
+            mocapStatusText.text = if (count > 0) {
+                "Selesai: $count frame tulang terekam. Tekan Simpan / Share atau Salin JSON."
+            } else {
+                "Belum ada kerangka tulang terdeteksi saat merekam."
+            }
+            return
+        }
+
+        synchronized(mocapLock) {
+            mocapFrames.clear()
+        }
+        mocapStartMs = System.currentTimeMillis()
+        isRecordingMocap.set(true)
+        btnRecordMocap.text = "■ Stop Rekam"
+        mocapRecBadge.text = "● REC 00:00 (0 f)"
+        mocapRecBadge.visibility = View.VISIBLE
+        mocapStatusText.text = "Merekam tulang (0 frame)... Arahkan badan ke kamera."
+    }
+
+    private fun buildMocapJson(): String? {
+        val snapshot: List<MocapFrame>
+        synchronized(mocapLock) {
+            if (mocapFrames.isEmpty()) return null
+            snapshot = ArrayList(mocapFrames)
+        }
+        val sb = StringBuilder(snapshot.size * 1400)
+        sb.append("{\n")
+        sb.append("  \"app\": \"KinectOTGViewer\",\n")
+        sb.append("  \"format\": \"mlkit-pose-33-mocap-v1\",\n")
+        sb.append("  \"width\": 640,\n")
+        sb.append("  \"height\": 480,\n")
+        sb.append("  \"frameCount\": ").append(snapshot.size).append(",\n")
+        sb.append("  \"frames\": [\n")
+        for (i in snapshot.indices) {
+            val f = snapshot[i]
+            sb.append("    {\"tMs\":").append(f.tMs)
+              .append(",\"mode\":\"").append(f.mode).append("\",\"joints\":[")
+            for (j in f.joints.indices) {
+                val jt = f.joints[j]
+                sb.append("{\"id\":").append(jt.id)
+                  .append(",\"name\":\"").append(jt.name)
+                  .append("\",\"x\":").append(String.format(Locale.US, "%.2f", jt.x))
+                  .append(",\"y\":").append(String.format(Locale.US, "%.2f", jt.y))
+                  .append(",\"z\":").append(String.format(Locale.US, "%.2f", jt.z))
+                  .append(",\"vis\":").append(String.format(Locale.US, "%.3f", jt.vis))
+                  .append("}")
+                if (j + 1 < f.joints.size) sb.append(",")
+            }
+            sb.append("]}")
+            if (i + 1 < snapshot.size) sb.append(",")
+            sb.append("\n")
+        }
+        sb.append("  ]\n}")
+        return sb.toString()
+    }
+
+    private fun saveAndShareMocap() {
+        val json = buildMocapJson()
+        if (json == null) {
+            Toast.makeText(this, "Rekam tulang terlebih dahulu sebelum menyimpan", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val fileName = "kinect_mocap_$stamp.json"
+            val dir = File(getExternalFilesDir(null) ?: filesDir, "Mocap").apply { mkdirs() }
+            val outFile = File(dir, fileName)
+            outFile.writeText(json, Charsets.UTF_8)
+
+            var downloadSaved = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    val cv = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/KinectMocap")
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
+                    if (uri != null) {
+                        contentResolver.openOutputStream(uri)?.use { os ->
+                            os.write(json.toByteArray(Charsets.UTF_8))
+                        }
+                        downloadSaved = true
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            mocapStatusText.text = if (downloadSaved) {
+                "Tersimpan ke Download/KinectMocap/$fileName"
+            } else {
+                "Tersimpan: ${outFile.absolutePath}"
+            }
+
+            val shareUri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", outFile)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/json"
+                putExtra(Intent.EXTRA_STREAM, shareUri)
+                putExtra(Intent.EXTRA_SUBJECT, fileName)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(shareIntent, "Bagikan / Simpan Data Mocap JSON"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Gagal menyimpan mocap: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun copyMocapJson() {
+        val json = buildMocapJson()
+        if (json == null) {
+            Toast.makeText(this, "Belum ada data mocap untuk disalin", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (json.length > 450_000) {
+            Toast.makeText(this, "Data terlalu panjang untuk clipboard, gunakan Simpan / Share", Toast.LENGTH_LONG).show()
+            return
+        }
+        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cb.setPrimaryClip(ClipData.newPlainText("KinectMocapJSON", json))
+        Toast.makeText(this, "Data Mocap JSON disalin ke clipboard", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun triggerAsyncVision(sourceBitmap: Bitmap) {
         if (!isVisionBusy.compareAndSet(false, true)) return
-        visionWorkCanvas.drawBitmap(frontCleanBitmap, 0f, 0f, null)
+        visionWorkCanvas.drawBitmap(sourceBitmap, 0f, 0f, null)
         val image = InputImage.fromBitmap(visionWorkBitmap, 0)
         poseDetector.process(image).addOnSuccessListener { pose ->
+            captureMocapFrameIfActive(pose)
             faceDetector.process(image).addOnSuccessListener { faces ->
                 val pairs = listOf(
                     PoseLandmark.LEFT_SHOULDER to PoseLandmark.RIGHT_SHOULDER,
@@ -908,6 +1183,13 @@ class MainActivity : AppCompatActivity() {
                 val joints = pose.allPoseLandmarks.map { floatArrayOf(it.position.x, it.position.y) }
                 val faceRects = faces.map { it.boundingBox }
                 latestOverlay = OverlaySnapshot(bones, joints, faceRects)
+                if (!isRecordingMocap.get()) {
+                    val frameCnt: Int
+                    synchronized(mocapLock) { frameCnt = mocapFrames.size }
+                    runOnUiThread {
+                        mocapStatusText.text = "Mocap siap · ${frameCnt} frame tersimpan · Sendi aktif: ${joints.size}"
+                    }
+                }
             }.addOnCompleteListener {
                 isVisionBusy.set(false)
             }
