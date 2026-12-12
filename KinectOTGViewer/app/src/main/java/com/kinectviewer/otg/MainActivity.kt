@@ -59,7 +59,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var initLogContainer: View
     private lateinit var btnDepth: Button
     private lateinit var btnIr: Button
-    private lateinit var btnBoth: Button
     private lateinit var btnToggleLog: Button
 
     private val usbExecutor = Executors.newSingleThreadExecutor()
@@ -74,7 +73,7 @@ class MainActivity : AppCompatActivity() {
     private val isVisionBusy = AtomicBoolean(false)
     private var lastVisionMs = 0L
     @Volatile
-    private var streamMode = 2 // 0 = Depth, 1 = IR, 2 = Dual Depth + IR (TDM)
+    private var streamMode = 1 // 0 = Depth 11-bit, 1 = IR 8-bit (mode tunggal ringan)
 
     @Volatile
     private var activeAltSetting = 1
@@ -203,7 +202,6 @@ class MainActivity : AppCompatActivity() {
         initLogContainer = findViewById(R.id.initLogContainer)
         btnDepth = findViewById(R.id.btnModeDepth)
         btnIr = findViewById(R.id.btnModeIr)
-        btnBoth = findViewById(R.id.btnModeBoth)
         btnToggleLog = findViewById(R.id.btnToggleLog)
 
         depthView.setImageBitmap(depthBitmap)
@@ -212,7 +210,6 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnConnect).setOnClickListener { scanAndRequestKinect() }
         btnDepth.setOnClickListener { switchMode(0) }
         btnIr.setOnClickListener { switchMode(1) }
-        btnBoth.setOnClickListener { switchMode(2) }
         btnToggleLog.setOnClickListener {
             initLogContainer.visibility = if (initLogContainer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         }
@@ -252,18 +249,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun modeName(mode: Int): String = when (mode) {
-        0 -> "Depth 11-bit"
-        1 -> "IR 8-bit"
-        else -> "Dual TDM"
-    }
+    private fun modeName(mode: Int): String = if (mode == 0) "Depth 11-bit" else "IR 8-bit"
 
     private fun updateViewVisibility() {
-        depthView.visibility = if (streamMode == 0 || streamMode == 2) View.VISIBLE else View.GONE
-        irView.visibility = if (streamMode == 1 || streamMode == 2) View.VISIBLE else View.GONE
+        depthView.visibility = if (streamMode == 0) View.VISIBLE else View.GONE
+        irView.visibility = if (streamMode == 1) View.VISIBLE else View.GONE
         btnDepth.alpha = if (streamMode == 0) 1.0f else 0.55f
         btnIr.alpha = if (streamMode == 1) 1.0f else 0.55f
-        btnBoth.alpha = if (streamMode == 2) 1.0f else 0.55f
     }
 
     private fun decodeIsoMaxPacketSize(rawMax: Int): Int {
