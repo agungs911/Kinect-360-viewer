@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bodi bar sensor Kinect 360 -->
+    <path
+        android:fillColor="#1E293B"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="1.8"
+        android:pathData="M20,44 C20,41.8 21.8,40 24,40 L84,40 C86.2,40 88,41.8 88,44 L88,60 C88,62.2 86.2,64 84,64 L24,64 C21.8,64 20,62.2 20,60 Z" />
+    <!-- Tiang penyangga bawah -->
+    <path
+        android:fillColor="#334155"
+        android:pathData="M48,64 L60,64 L62,71 L46,71 Z" />
+    <path
+        android:fillColor="#1E293B"
+        android:pathData="M36,71 L72,71 L74,75 L34,75 Z" />
+    <!-- Lensa Kiri: Proyektor IR -->
+    <path
+        android:fillColor="#07090E"
+        android:strokeColor="#F59E0B"
+        android:strokeWidth="1.6"
+        android:pathData="M31,52 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0" />
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M31,52 m-2,0 a2,2 0 1,0 4,0 a2,2 0 1,0 -4,0" />
+    <!-- Lensa Tengah: Kamera RGB / IR -->
+    <path
+        android:fillColor="#07090E"
+        android:strokeColor="#94A3B8"
+        android:strokeWidth="1.4"
+        android:pathData="M54,52 m-4.5,0 a4.5,4.5 0 1,0 9,0 a4.5,4.5 0 1,0 -9,0" />
+    <!-- Lensa Kanan: Sensor Kedalaman Depth -->
+    <path
+        android:fillColor="#07090E"
+        android:strokeColor="#06B6D4"
+        android:strokeWidth="1.6"
+        android:pathData="M71,52 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0" />
+    <path
+        android:fillColor="#22D3EE"
+        android:pathData="M71,52 m-2,0 a2,2 0 1,0 4,0 a2,2 0 1,0 -4,0" />
+    <!-- LED Indikator Status -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M81,52 m-1.8,0 a1.8,1.8 0 1,0 3.6,0 a1.8,1.8 0 1,0 -3.6,0" />
+</vector>
