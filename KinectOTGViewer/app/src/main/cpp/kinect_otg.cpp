@@ -137,22 +137,22 @@ static void initDepthLut() {
 
 static int ps1080WriteReg(int fd, uint16_t reg, uint16_t value, bool logToInit = true, int* outErrno = nullptr) {
     if (outErrno) *outErrno = 0;
-    uint16_t reqTag = g_tag++;
-    uint8_t cmd[12];
-    cmd[0] = 0x47; // 'G'
-    cmd[1] = 0x4D; // 'M'
-    cmd[2] = 0x02; cmd[3] = 0x00; // 2 words
-    cmd[4] = 0x03; cmd[5] = 0x00; // write reg opcode
-    cmd[6] = static_cast<uint8_t>(reqTag & 0xFF);
-    cmd[7] = static_cast<uint8_t>((reqTag >> 8) & 0xFF);
-    cmd[8] = static_cast<uint8_t>(reg & 0xFF);
-    cmd[9] = static_cast<uint8_t>((reg >> 8) & 0xFF);
-    cmd[10] = static_cast<uint8_t>(value & 0xFF);
-    cmd[11] = static_cast<uint8_t>((value >> 8) & 0xFF);
+    int lastErr = 0;
 
-    int rc = -1;
-    int outErr = 0;
-    for (int outTry = 0; outTry < 2; ++outTry) {
+    for (int cmdTry = 0; cmdTry < 3; ++cmdTry) {
+        uint16_t reqTag = g_tag++;
+        uint8_t cmd[12];
+        cmd[0] = 0x47; // 'G'
+        cmd[1] = 0x4D; // 'M'
+        cmd[2] = 0x02; cmd[3] = 0x00; // 2 words
+        cmd[4] = 0x03; cmd[5] = 0x00; // write reg opcode
+        cmd[6] = static_cast<uint8_t>(reqTag & 0xFF);
+        cmd[7] = static_cast<uint8_t>((reqTag >> 8) & 0xFF);
+        cmd[8] = static_cast<uint8_t>(reg & 0xFF);
+        cmd[9] = static_cast<uint8_t>((reg >> 8) & 0xFF);
+        cmd[10] = static_cast<uint8_t>(value & 0xFF);
+        cmd[11] = static_cast<uint8_t>((value >> 8) & 0xFF);
+
         usbdevfs_ctrltransfer out{};
         out.bRequestType = 0x40;
         out.bRequest = 0x00;
@@ -161,56 +161,104 @@ static int ps1080WriteReg(int fd, uint16_t reg, uint16_t value, bool logToInit =
         out.wLength = sizeof(cmd);
         out.timeout = 1500;
         out.data = cmd;
-        rc = ioctl(fd, USBDEVFS_CONTROL, &out);
-        outErr = (rc < 0) ? errno : 0;
-        if (rc >= 0) break;
-        if (outErr == EPROTO || outErr == EAGAIN || outErr == ETIMEDOUT) {
-            usleep(40000); // beri jeda 40ms sebelum retry jika OTG host kena glitch microframe
+        int rc = ioctl(fd, USBDEVFS_CONTROL, &out);
+        int outErr = (rc < 0) ? errno : 0;
+
+        if (rc < 0) {
+            lastErr = outErr;
+            if (outErr == ENODEV || outErr == EBADF || outErr == ESHUTDOWN) {
+                if (outErrno) *outErrno = outErr;
+                g_statRegErrors.fetch_add(1);
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "REG 0x%04x<=0x%04x OUT DEV GONE rc=%d errno=%d", reg, value, rc, outErr);
+                LOGE("%s", buf);
+                if (logToInit) appendInitLog(buf);
+                return rc;
+            }
+            if (cmdTry < 2 && (outErr == EPROTO || outErr == EAGAIN || outErr == ETIMEDOUT)) {
+                usleep(45000);
+                continue;
+            }
+            if (outErrno) *outErrno = outErr;
+            g_statRegErrors.fetch_add(1);
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "REG 0x%04x<=0x%04x OUT FAIL rc=%d errno=%d (try=%d)", reg, value, rc, outErr, cmdTry + 1);
+            LOGE("%s", buf);
+            if (logToInit) appendInitLog(buf);
+            return rc;
+        }
+
+        // Sesuai libfreenect send_cmd: poll control-in 0xC0 selama actual_len == 0/512 atau glitch OTG (EPROTO/EAGAIN/ETIMEDOUT)
+        uint8_t ack[512]{};
+        int inRc = -1;
+        int inErrno = 0;
+        int tries = 0;
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            usbdevfs_ctrltransfer in{};
+            in.bRequestType = 0xC0;
+            in.bRequest = 0x00;
+            in.wValue = 0x0000;
+            in.wIndex = 0x0000;
+            in.wLength = sizeof(ack);
+            in.timeout = 500;
+            in.data = ack;
+            inRc = ioctl(fd, USBDEVFS_CONTROL, &in);
+            inErrno = (inRc < 0) ? errno : 0;
+            tries++;
+            if (inRc == 0 || inRc == 512) {
+                usleep(3000);
+                continue;
+            }
+            if (inRc < 0) {
+                if (inErrno == ENODEV || inErrno == EBADF || inErrno == ESHUTDOWN) {
+                    break;
+                }
+                if (inErrno == EAGAIN || inErrno == ETIMEDOUT || inErrno == EPROTO) {
+                    usleep(inErrno == EPROTO ? 12000 : 4000);
+                    continue;
+                }
+                break;
+            }
+            if (inRc >= 8 && ack[0] == 0x52 && ack[1] == 0x42) {
+                uint16_t seenTag = static_cast<uint16_t>(ack[6]) | (static_cast<uint16_t>(ack[7]) << 8);
+                if (seenTag != reqTag && seenTag < reqTag && attempt < 12) {
+                    usleep(2000);
+                    continue;
+                }
+            }
+            break;
+        }
+
+        bool validRb = (inRc >= 4 && ack[0] == 0x52 && ack[1] == 0x42);
+        uint16_t ackTag = (inRc >= 8) ? (static_cast<uint16_t>(ack[6]) | (static_cast<uint16_t>(ack[7]) << 8)) : 0;
+        uint16_t ackStatus = (inRc >= 10) ? (static_cast<uint16_t>(ack[8]) | (static_cast<uint16_t>(ack[9]) << 8)) : 0xFFFF;
+        bool ok = validRb && (ackStatus == 0);
+
+        if (ok) {
+            if (logToInit) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                              "REG 0x%04x<=0x%04x OK RB in=%d tag=%u st=%u try=%d(c=%d)",
+                              reg, value, inRc, ackTag, ackStatus, tries, cmdTry + 1);
+                LOGI("%s", buf);
+                appendInitLog(buf);
+            }
+            // Jeda wajib 25ms antar perintah kontrol agar PS1080 & USB OTG Android stabil saat switch mode
+            usleep(25000);
+            return 0;
+        }
+
+        lastErr = inErrno;
+        if (inErrno == ENODEV || inErrno == EBADF || inErrno == ESHUTDOWN) {
+            if (outErrno) *outErrno = inErrno;
+            g_statRegErrors.fetch_add(1);
+            return -1;
+        }
+        if (cmdTry < 2) {
+            usleep(50000);
             continue;
         }
-        break;
-    }
 
-    if (rc < 0) {
-        if (outErrno) *outErrno = outErr;
-        g_statRegErrors.fetch_add(1);
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), "REG 0x%04x<=0x%04x OUT FAIL rc=%d errno=%d", reg, value, rc, outErr);
-        LOGE("%s", buf);
-        appendInitLog(buf);
-        return rc;
-    }
-
-    // Sesuai libfreenect send_cmd: poll control-in 0xC0 selama actual_len == 0 atau == 512
-    uint8_t ack[512]{};
-    int inRc = -1;
-    int inErrno = 0;
-    int tries = 0;
-    for (int attempt = 0; attempt < 12; ++attempt) {
-        usbdevfs_ctrltransfer in{};
-        in.bRequestType = 0xC0;
-        in.bRequest = 0x00;
-        in.wValue = 0x0000;
-        in.wIndex = 0x0000;
-        in.wLength = sizeof(ack);
-        in.timeout = 500;
-        in.data = ack;
-        inRc = ioctl(fd, USBDEVFS_CONTROL, &in);
-        inErrno = (inRc < 0) ? errno : 0;
-        tries++;
-        if (inRc == 0 || inRc == 512 || (inRc < 0 && (inErrno == EAGAIN || inErrno == ETIMEDOUT))) {
-            usleep(2000);
-            continue;
-        }
-        break;
-    }
-
-    bool validRb = (inRc >= 4 && ack[0] == 0x52 && ack[1] == 0x42);
-    uint16_t ackTag = (inRc >= 8) ? (static_cast<uint16_t>(ack[6]) | (static_cast<uint16_t>(ack[7]) << 8)) : 0;
-    uint16_t ackStatus = (inRc >= 10) ? (static_cast<uint16_t>(ack[8]) | (static_cast<uint16_t>(ack[9]) << 8)) : 0xFFFF;
-    bool ok = validRb && (ackStatus == 0);
-
-    if (!ok) {
         if (outErrno && inErrno != 0) *outErrno = inErrno;
         g_statRegErrors.fetch_add(1);
         char buf[192];
@@ -218,22 +266,12 @@ static int ps1080WriteReg(int fd, uint16_t reg, uint16_t value, bool logToInit =
                       "REG 0x%04x<=0x%04x BAD ACK in=%d hdr=0x%02x%02x tag=%u/%u st=%u tries=%d errno=%d",
                       reg, value, inRc, ack[0], ack[1], ackTag, reqTag, ackStatus, tries, inErrno);
         LOGE("%s", buf);
-        appendInitLog(buf);
+        if (logToInit) appendInitLog(buf);
         return -1;
     }
 
-    if (logToInit) {
-        char buf[160];
-        std::snprintf(buf, sizeof(buf),
-                      "REG 0x%04x<=0x%04x OK RB in=%d tag=%u st=%u try=%d",
-                      reg, value, inRc, ackTag, ackStatus, tries);
-        LOGI("%s", buf);
-        appendInitLog(buf);
-    }
-
-    // Jeda wajib 20ms antar perintah kontrol agar PS1080 & USB OTG Android tidak mengalami EPROTO (71)
-    usleep(20000);
-    return 0;
+    if (outErrno) *outErrno = lastErr;
+    return -1;
 }
 
 static void unpackDepth11Bit(const uint8_t* src, uint16_t* dst) {
@@ -652,32 +690,25 @@ Java_com_kinectviewer_otg_MainActivity_nativeStartKinect(
 
     int seqRes = runRegInitSeq();
     if (seqRes != 0) {
-        appendInitLog("Gagal di tengah urutan register -> coba USBDEVFS_RESET & ulangi dari awal...");
-        int rstRc = ioctl(g_fd, USBDEVFS_RESET, 0);
-        int rstErr = (rstRc < 0) ? errno : 0;
-        usleep(350000);
-        unsigned int intfNum = 0;
-        int clmRc = ioctl(g_fd, USBDEVFS_CLAIMINTERFACE, &intfNum);
-        int clmErr = (clmRc < 0) ? errno : 0;
-        char rbuf[160];
-        std::snprintf(rbuf, sizeof(rbuf), "USBDEVFS_RESET rc=%d(e=%d) CLAIM(0) rc=%d(e=%d)",
-                      rstRc, rstErr, clmRc, clmErr);
-        LOGI("%s", rbuf);
-        appendInitLog(rbuf);
-        if (targetAlt > 0) {
-            usbdevfs_setinterface setIf{0, targetAlt};
-            ioctl(g_fd, USBDEVFS_SETINTERFACE, &setIf);
+        if (seqRes == ENODEV || seqRes == EBADF || seqRes == ESHUTDOWN) {
+            appendInitLog("USB OTG terputus saat inisialisasi (ENODEV/EBADF).");
+            return -seqRes;
         }
-        usleep(100000);
+        // JANGAN panggil USBDEVFS_RESET di Android OTG karena memicu putus-nyambung & errno=110!
+        appendInitLog("Ada register gagal -> tunggu 220ms & ulangi urutan tanpa reset port USB...");
+        usleep(220000);
         int retryRes = runRegInitSeq();
         if (retryRes != 0) {
-            appendInitLog("DIAGNOSIS: PS1080 EP0 tetap error (EPROTO/ETIMEDOUT) pasca-reset. Cabut-pasang adaptor 12V Kinect & kabel OTG.");
+            appendInitLog("DIAGNOSIS: PS1080 EP0 tetap error setelah retry. Periksa kabel OTG / adaptor 12V.");
+            if (retryRes == ENODEV || retryRes == EBADF || retryRes == ESHUTDOWN) {
+                return -retryRes;
+            }
         }
     }
 
-    // Jeda 50ms agar firmware menyalakan CMOS/endpoint sebelum pembacaan URB dimulai
-    usleep(50000);
-    appendInitLog("Stream ON + jeda 50ms selesai, mulai thread URB ISO");
+    // Jeda 60ms agar firmware menyalakan CMOS/endpoint sebelum pembacaan URB dimulai
+    usleep(60000);
+    appendInitLog("Stream ON + jeda 60ms selesai, mulai thread URB ISO");
 
     g_running.store(true);
     g_usbThread = std::thread(usbIsoThreadMain);
