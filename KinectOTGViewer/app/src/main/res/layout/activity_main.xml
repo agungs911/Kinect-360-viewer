@@ -4,53 +4,20 @@
     android:layout_height="match_parent"
     android:background="#07090E"
     android:orientation="vertical"
-    android:padding="12dp">
+    android:padding="10dp">
 
-    <LinearLayout
+    <!-- Baris Status Ringkas Atas -->
+    <TextView
+        android:id="@+id/statusText"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingBottom="8dp">
+        android:fontFamily="monospace"
+        android:paddingBottom="6dp"
+        android:text="Menunggu Kinect 360 via USB OTG..."
+        android:textColor="#E2E8F0"
+        android:textSize="11.5sp" />
 
-        <TextView
-            android:id="@+id/statusText"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:fontFamily="monospace"
-            android:text="Menunggu Kinect 360 via USB OTG..."
-            android:textColor="#E2E8F0"
-            android:textSize="13sp" />
-
-        <Button
-            android:id="@+id/btnModeDepth"
-            android:layout_width="wrap_content"
-            android:layout_height="40dp"
-            android:layout_marginEnd="6dp"
-            android:text="Depth" />
-
-        <Button
-            android:id="@+id/btnModeFrontCam"
-            android:layout_width="wrap_content"
-            android:layout_height="40dp"
-            android:layout_marginEnd="6dp"
-            android:text="Kamera Depan" />
-
-        <Button
-            android:id="@+id/btnToggleLog"
-            android:layout_width="wrap_content"
-            android:layout_height="40dp"
-            android:layout_marginEnd="6dp"
-            android:text="Log" />
-
-        <Button
-            android:id="@+id/btnConnect"
-            android:layout_width="wrap_content"
-            android:layout_height="40dp"
-            android:text="Hubungkan USB" />
-    </LinearLayout>
-
+    <!-- Setengah Atas (50%): Visual Kamera Lega (Portrait) -->
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
@@ -72,59 +39,183 @@
             android:background="#0E131D"
             android:contentDescription="Kamera Internal Depan"
             android:scaleType="fitCenter" />
+
+        <TextView
+            android:id="@+id/mocapRecBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|end"
+            android:layout_margin="8dp"
+            android:background="#CCDC2626"
+            android:fontFamily="monospace"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="4dp"
+            android:text="● REC 00:00"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
     </FrameLayout>
 
+    <!-- Setengah Bawah (50%): Tool Kamera, Perekam Tulang (Mocap), & Log USB -->
     <LinearLayout
-        android:id="@+id/initLogContainer"
         android:layout_width="match_parent"
-        android:layout_height="104dp"
-        android:layout_marginTop="6dp"
-        android:background="#0B111C"
+        android:layout_height="0dp"
+        android:layout_weight="1"
         android:orientation="vertical"
-        android:padding="6dp">
+        android:paddingTop="8dp">
 
+        <!-- Kontrol Kamera & USB OTG -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <TextView
+            <Button
+                android:id="@+id/btnModeDepth"
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
+                android:layout_height="38dp"
+                android:layout_marginEnd="4dp"
                 android:layout_weight="1"
-                android:fontFamily="monospace"
-                android:text="Log Handshake USB &amp; Register PS1080 (ACK 0x52 0x42)"
-                android:textColor="#38BDF8"
-                android:textSize="11sp"
-                android:textStyle="bold" />
+                android:minHeight="0dp"
+                android:paddingHorizontal="4dp"
+                android:text="Depth"
+                android:textSize="11sp" />
 
             <Button
-                android:id="@+id/btnCopyLog"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
+                android:id="@+id/btnModeFrontCam"
+                android:layout_width="0dp"
+                android:layout_height="38dp"
+                android:layout_marginEnd="4dp"
+                android:layout_weight="1"
                 android:minHeight="0dp"
-                android:paddingHorizontal="10dp"
-                android:paddingVertical="2dp"
-                android:text="Salin Log"
-                android:textSize="10sp" />
+                android:paddingHorizontal="4dp"
+                android:text="Kamera Depan"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btnConnect"
+                android:layout_width="0dp"
+                android:layout_height="38dp"
+                android:layout_weight="1"
+                android:minHeight="0dp"
+                android:paddingHorizontal="4dp"
+                android:text="Hubungkan USB"
+                android:textSize="11sp" />
         </LinearLayout>
 
-        <ScrollView
-            android:id="@+id/initLogScroll"
+        <!-- Panel Tool Perekam Tulang (Motion Capture) -->
+        <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:layout_marginTop="2dp">
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:background="#0E1726"
+            android:orientation="vertical"
+            android:padding="8dp">
 
             <TextView
-                android:id="@+id/initLogText"
+                android:id="@+id/mocapStatusText"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:fontFamily="monospace"
-                android:text="Menunggu inisialisasi USB Kinect 360..."
-                android:textColor="#94A3B8"
-                android:textIsSelectable="true"
-                android:textSize="10.5sp" />
-        </ScrollView>
+                android:text="Mocap siap · 0 frame · Sendi aktif: 0"
+                android:textColor="#38BDF8"
+                android:textSize="11sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="5dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnRecordMocap"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1.1"
+                    android:minHeight="0dp"
+                    android:paddingHorizontal="4dp"
+                    android:text="● Rekam Mocap"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnSaveMocap"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:minHeight="0dp"
+                    android:paddingHorizontal="4dp"
+                    android:text="Simpan / Share"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnCopyMocap"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="0.9"
+                    android:minHeight="0dp"
+                    android:paddingHorizontal="4dp"
+                    android:text="Salin JSON"
+                    android:textSize="11sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Log Handshake USB & Register PS1080 -->
+        <LinearLayout
+            android:id="@+id/initLogContainer"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_marginTop="6dp"
+            android:layout_weight="1"
+            android:background="#0B111C"
+            android:orientation="vertical"
+            android:padding="6dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:fontFamily="monospace"
+                    android:text="Log USB &amp; PS1080 (ACK 0x52 0x42)"
+                    android:textColor="#38BDF8"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnCopyLog"
+                    android:layout_width="wrap_content"
+                    android:layout_height="28dp"
+                    android:minHeight="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:paddingVertical="2dp"
+                    android:text="Salin Log"
+                    android:textSize="10sp" />
+            </LinearLayout>
+
+            <ScrollView
+                android:id="@+id/initLogScroll"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_marginTop="3dp">
+
+                <TextView
+                    android:id="@+id/initLogText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:text="Menunggu inisialisasi USB Kinect 360..."
+                    android:textColor="#94A3B8"
+                    android:textIsSelectable="true"
+                    android:textSize="10.5sp" />
+            </ScrollView>
+        </LinearLayout>
     </LinearLayout>
 </LinearLayout>
