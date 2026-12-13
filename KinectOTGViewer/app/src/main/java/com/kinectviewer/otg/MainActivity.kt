@@ -521,7 +521,12 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                javaAltSelected = conn.setInterface(isoInterface)
+                javaAltSelected = if (activeAltSetting > 0) {
+                    conn.setInterface(isoInterface)
+                } else {
+                    // Alt 0 pada 0x02ae sudah aktif dari claimInterface; memanggil setInterface(0,0) justru menghentikan stream
+                    true
+                }
             } else {
                 javaAltSelected = false
             }
