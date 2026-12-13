@@ -29,7 +29,7 @@ static constexpr int IR_RAW_HEIGHT = 488; // Kinect 360 IR mengirim 640x488 (8 b
 static constexpr int PIXELS = WIDTH * HEIGHT;
 static constexpr int IR_RAW_SIZE = WIDTH * IR_RAW_HEIGHT; // 312,320 byte
 static constexpr int DEPTH_PACKED_SIZE = 422400; // 640*480*11/8
-static constexpr int NUM_URBS_PER_EP = 16;
+static constexpr int NUM_URBS_PER_EP = 24;
 
 struct StreamAssembly {
     bool synced = false;
@@ -373,14 +373,26 @@ static void fillDepthGapsFromNeighbors(uint16_t* raw, const uint16_t* validBytes
             } else {
                 raw[i] = d;
             }
-        } else if (hasUp1) {
+            continue;
+        }
+        if (hasUp1) {
             raw[i] = raw[i - WIDTH];
-        } else if (hasDn1) {
+            continue;
+        }
+        if (hasDn1) {
             raw[i] = raw[i + WIDTH];
-        } else if (i >= 2 * WIDTH && g_depthFreshMask[i - 2 * WIDTH]) {
-            raw[i] = raw[i - 2 * WIDTH];
-        } else if (i + 2 * WIDTH < PIXELS && g_depthFreshMask[i + 2 * WIDTH]) {
-            raw[i] = raw[i + 2 * WIDTH];
+            continue;
+        }
+        for (int dy = 2; dy <= 4; ++dy) {
+            int off = dy * WIDTH;
+            if (i >= off && g_depthFreshMask[i - off]) {
+                raw[i] = raw[i - off];
+                break;
+            }
+            if (i + off < PIXELS && g_depthFreshMask[i + off]) {
+                raw[i] = raw[i + off];
+                break;
+            }
         }
     }
 }
@@ -451,7 +463,7 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
     const int defaultStride = isDepth ? 1748 : 1908;
 
     auto commitDepthFrame = [&]() {
-        if (st.okPkts >= 10 || (!g_hasDepthBase && st.writePos >= 260000)) {
+        if (st.okPkts >= 8 || (!g_hasDepthBase && st.writePos >= 220000)) {
             std::memcpy(g_depthHoldBuf, g_depthWork, DEPTH_PACKED_SIZE);
             g_hasDepthBase = true;
         }
@@ -466,7 +478,7 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
 
     if (nibble == 0x01) {
         if (st.synced && isDepth) {
-            if (st.receivedPkts >= 40 && st.writePos >= 240000) {
+            if (st.receivedPkts >= 24 && st.writePos >= 200000) {
                 commitDepthFrame();
             } else {
                 g_cntDropped++;
@@ -521,7 +533,7 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
         if (!st.synced) return;
         int pktIdx = static_cast<int>(static_cast<uint8_t>(seq - st.sofSeq));
         if (pktIdx <= 0 || pktIdx > 245 || (pktIdx + 8 < st.maxPktIdx)) {
-            if (isDepth && st.receivedPkts >= 35 && st.writePos >= 220000) {
+            if (isDepth && st.receivedPkts >= 24 && st.writePos >= 200000) {
                 commitDepthFrame();
             } else {
                 g_cntDropped++;
@@ -570,7 +582,7 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
     if (nibble == 0x05) {
         bool validFrame = false;
         if (isDepth) {
-            validFrame = (st.receivedPkts >= 35 && st.writePos >= 220000 && st.writePos <= DEPTH_PACKED_SIZE + 2048);
+            validFrame = (st.receivedPkts >= 24 && st.writePos >= 200000 && st.writePos <= DEPTH_PACKED_SIZE + 2048);
         } else {
             validFrame = (st.receivedPkts >= 150 && st.writePos >= 280000);
         }
