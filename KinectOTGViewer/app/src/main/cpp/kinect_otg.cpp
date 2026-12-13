@@ -33,10 +33,15 @@ static constexpr int NUM_URBS_PER_EP = 24;
 
 struct StreamAssembly {
     bool synced = false;
+    uint8_t sofSeq = 0;
     uint8_t expectedSeq = 0;
     int writePos = 0;
-    int stride = 0;
+    int stride = 1748;
     int receivedPkts = 0;
+    int okPkts = 0;
+    int salvPkts = 0;
+    int minOkLen = 0;
+    int maxOkLen = 0;
     int sofLen = 0;
     int midLen = 0;
     int eofLen = 0;
@@ -45,10 +50,15 @@ struct StreamAssembly {
 
     void reset() {
         synced = false;
+        sofSeq = 0;
         expectedSeq = 0;
         writePos = 0;
-        stride = 0;
+        stride = 1748;
         receivedPkts = 0;
+        okPkts = 0;
+        salvPkts = 0;
+        minOkLen = 0;
+        maxOkLen = 0;
         sofLen = 0;
         midLen = 0;
         eofLen = 0;
@@ -68,6 +78,8 @@ static uint16_t g_tag = 1;
 
 static uint16_t g_depthMmLut[2048];
 static uint8_t g_depthWork[DEPTH_PACKED_SIZE];
+static uint8_t g_depthHoldBuf[DEPTH_PACKED_SIZE];
+static bool g_hasDepthBase = false;
 static uint8_t g_irWork[IR_RAW_SIZE];
 static StreamAssembly g_depthAsm;
 static StreamAssembly g_irAsm;
@@ -132,7 +144,6 @@ static int g_diagErrRbLogs = 0;
 static int g_diagFrameLogs = 0;
 static int g_diagStatLogs = 0;
 static int g_totalDepthFrames = 0;
-static bool g_triedLowFps = false;
 
 static long long nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -345,7 +356,7 @@ static void renderDepthRgba(const uint16_t* raw, uint8_t* rgbaOut) {
     }
 }
 
-static void processIsoPacket(const uint8_t* data, int len, bool isDepth) {
+static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool isSalvaged = false) {
     if (len <= 12) return;
     if (data[0] != 0x52 || data[1] != 0x42) return; // 'R' 'B'
 
@@ -354,10 +365,12 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth) {
     uint8_t nibble = flag & 0x0F;
     uint8_t seq = data[5];
     g_lastFlagSeen = static_cast<int>(flag);
-    g_lastPktLenSeen = len;
+    if (!isSalvaged) {
+        g_lastPktLenSeen = len;
+    }
 
     if (isDepth) {
-        g_cntDepthPkts++;
+        if (!isSalvaged) g_cntDepthPkts++;
         if (flag != 0x71 && flag != 0x72 && flag != 0x75) {
             if (g_diagPktLogs < 12) {
                 char buf[128];
@@ -376,7 +389,7 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth) {
     const uint8_t* payload = data + 12;
     int plen = len - 12;
 
-    if (isDepth && g_diagOkPktLogs < 6) {
+    if (isDepth && !isSalvaged && g_diagOkPktLogs < 6) {
         char buf[128];
         std::snprintf(buf, sizeof(buf), "OKPKT#%d len=%d fl=0x%02x seq=%u pad=0x%02x",
                       g_diagOkPktLogs + 1, len, flag, seq, data[2]);
@@ -391,69 +404,101 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth) {
 
     if (nibble == 0x01) {
         if (st.synced && isDepth) {
-            g_cntDropped++;
+            // Jika frame sebelumnya sudah mengumpulkan mayoritas paket tanpa EOF, tetap render agar FPS stabil
+            if (st.receivedPkts >= 150 && st.writePos >= 360000) {
+                std::memcpy(g_depthHoldBuf, g_depthWork, DEPTH_PACKED_SIZE);
+                g_hasDepthBase = true;
+                {
+                    std::lock_guard<std::mutex> lock(g_frameMutex);
+                    std::memcpy(g_depthReadyBuf, g_depthWork, DEPTH_PACKED_SIZE);
+                    g_depthReady = true;
+                    g_cntDepthFrames++;
+                    g_totalDepthFrames++;
+                }
+            } else {
+                g_cntDropped++;
+            }
             if (g_diagFrameLogs < 6) {
-                char buf[160];
+                char buf[180];
                 std::snprintf(buf, sizeof(buf),
-                              "FRM#%d DROP_SOF pkts=%d sof=%d mid=%d dlt=%d pos=%d",
-                              g_diagFrameLogs + 1, st.receivedPkts, st.sofLen, st.midLen,
-                              st.deltaCount, st.writePos);
+                              "FRM#%d SOF_END pkts=%d(ok=%d,sv=%d) min=%d max=%d pos=%d",
+                              g_diagFrameLogs + 1, st.receivedPkts, st.okPkts, st.salvPkts,
+                              st.minOkLen, st.maxOkLen, st.writePos);
                 appendInitLog(buf);
                 g_diagFrameLogs++;
             }
         }
-        // Start of Frame (SOF) — bersihkan buffer kerja agar tidak pernah mencampur garis frame lama
-        std::memset(workBuf, 0, capacity);
+        // Start of Frame (SOF) — pertahankan dasar frame sebelumnya jika sudah ada agar bagian 800B yg kena EPROTO tetap terisi
+        if (isDepth && g_hasDepthBase) {
+            std::memcpy(workBuf, g_depthHoldBuf, capacity);
+        } else {
+            std::memset(workBuf, 0, capacity);
+        }
         st.synced = true;
+        st.sofSeq = seq;
         st.writePos = 0;
         st.receivedPkts = 1;
+        st.okPkts = isSalvaged ? 0 : 1;
+        st.salvPkts = isSalvaged ? 1 : 0;
         st.expectedSeq = static_cast<uint8_t>(seq + 1);
         st.sofLen = plen;
         st.midLen = 0;
         st.eofLen = 0;
         st.deltaCount = 0;
-        st.stride = (plen >= 900 && plen <= 1908) ? plen : defaultStride;
+        st.minOkLen = (!isSalvaged) ? len : 0;
+        st.maxOkLen = (!isSalvaged) ? len : 0;
+        st.stride = (!isSalvaged && plen >= 1600 && plen <= 1908) ? plen : defaultStride;
         st.corrupt = false;
+
+        int copy = std::min(plen, capacity);
+        if (copy > 0) {
+            std::memcpy(workBuf, payload, copy);
+            st.writePos = copy;
+        }
     } else {
         if (!st.synced) return;
-        uint8_t delta = static_cast<uint8_t>(seq - st.expectedSeq);
-        if (delta > 0) {
-            int stride = (st.stride > 0) ? st.stride : defaultStride;
-            if (delta <= 8) {
-                st.writePos += static_cast<int>(delta) * stride;
-                st.deltaCount += static_cast<int>(delta);
-            } else {
-                st.synced = false;
-                g_cntDropped++;
-                return;
-            }
+        int pktIdx = static_cast<int>(static_cast<uint8_t>(seq - st.sofSeq));
+        if (pktIdx <= 0 || pktIdx > 252) {
+            st.synced = false;
+            g_cntDropped++;
+            return;
         }
+        uint8_t delta = static_cast<uint8_t>(seq - st.expectedSeq);
+        if (delta > 0) st.deltaCount += static_cast<int>(delta);
         st.expectedSeq = static_cast<uint8_t>(seq + 1);
         st.receivedPkts++;
+        if (isSalvaged) st.salvPkts++;
+        else st.okPkts++;
+
         if (nibble == 0x02) {
-            if (st.midLen == 0) st.midLen = plen;
-            if (plen >= 1600 && plen <= 1908) {
-                st.stride = plen;
+            if (!isSalvaged) {
+                if (st.midLen == 0) st.midLen = plen;
+                if (st.minOkLen == 0 || len < st.minOkLen) st.minOkLen = len;
+                if (len > st.maxOkLen) st.maxOkLen = len;
+                if (plen >= 1600 && plen <= 1908 && st.okPkts <= 3) {
+                    st.stride = plen;
+                }
             }
         } else {
             st.eofLen = plen;
         }
-    }
 
-    if (st.writePos >= 0 && st.writePos < capacity) {
-        int copy = std::min(plen, capacity - st.writePos);
-        if (copy > 0) {
-            std::memcpy(workBuf + st.writePos, payload, copy);
-            st.writePos += copy;
+        int targetPos = isDepth ? (pktIdx * st.stride) : st.writePos;
+        if (targetPos >= 0 && targetPos < capacity) {
+            int copy = std::min(plen, capacity - targetPos);
+            if (copy > 0) {
+                std::memcpy(workBuf + targetPos, payload, copy);
+            }
+            if (targetPos + plen > st.writePos) {
+                st.writePos = targetPos + plen;
+            }
         }
-    } else {
-        st.writePos += plen;
     }
 
     if (nibble == 0x05) {
         bool validFrame = false;
         if (isDepth) {
-            validFrame = (st.receivedPkts >= 200 && st.writePos >= 400000 && st.writePos <= DEPTH_PACKED_SIZE);
+            validFrame = (st.receivedPkts >= 80 && st.writePos >= 380000 && st.writePos <= DEPTH_PACKED_SIZE + 2048);
         } else {
             validFrame = (st.receivedPkts >= 150 && st.writePos >= 280000);
         }
@@ -463,16 +508,21 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth) {
             uint16_t raw0 = ((g_depthWork[0] << 3) | (g_depthWork[1] >> 5)) & 0x7FF;
             int midByte = (DEPTH_PACKED_SIZE / 2 / 11) * 11;
             uint16_t rawC = ((g_depthWork[midByte] << 3) | (g_depthWork[midByte + 1] >> 5)) & 0x7FF;
-            char buf[180];
+            int seqSpan = static_cast<int>(static_cast<uint8_t>(seq - st.sofSeq)) + 1;
+            char buf[200];
             std::snprintf(buf, sizeof(buf),
-                          "FRM#%d pkts=%d sof=%d mid=%d eof=%d dlt=%d pos=%d ok=%d r0=%u rC=%u",
-                          g_diagFrameLogs + 1, st.receivedPkts, st.sofLen, st.midLen, st.eofLen,
-                          st.deltaCount, st.writePos, validFrame ? 1 : 0, raw0, rawC);
+                          "FRM#%d pkts=%d(ok=%d,sv=%d) span=%d min=%d max=%d eof=%d pos=%d ok=%d r0=%u rC=%u",
+                          g_diagFrameLogs + 1, st.receivedPkts, st.okPkts, st.salvPkts, seqSpan,
+                          st.minOkLen, st.maxOkLen, st.eofLen, st.writePos, validFrame ? 1 : 0, raw0, rawC);
             appendInitLog(buf);
             g_diagFrameLogs++;
         }
 
         if (validFrame) {
+            if (isDepth) {
+                std::memcpy(g_depthHoldBuf, g_depthWork, DEPTH_PACKED_SIZE);
+                g_hasDepthBase = true;
+            }
             std::lock_guard<std::mutex> lock(g_frameMutex);
             if (isDepth) {
                 std::memcpy(g_depthReadyBuf, g_depthWork, DEPTH_PACKED_SIZE);
@@ -506,6 +556,8 @@ static void usbIsoThreadMain() {
     int inFlightCount = 0;
     g_depthAsm.reset();
     g_irAsm.reset();
+    std::memset(g_depthHoldBuf, 0, sizeof(g_depthHoldBuf));
+    g_hasDepthBase = false;
     g_cntDepthFrames = 0;
     g_cntIrFrames = 0;
     g_cntDepthPkts = 0;
@@ -521,7 +573,6 @@ static void usbIsoThreadMain() {
     g_diagFrameLogs = 0;
     g_diagStatLogs = 0;
     g_totalDepthFrames = 0;
-    g_triedLowFps = false;
 
     auto submitIsoEp = [&](uint8_t epAddr, int pktSize) {
         int clampedPkt = std::max(1920, std::min(3072, pktSize));
@@ -617,8 +668,23 @@ static void usbIsoThreadMain() {
                     }
                     if (desc.status != 0) {
                         g_cntIsoErrors++;
+                        // Pulihkan transaksi USB #1 (960 B = 12 hdr + 948 payload) bila header RB valid
+                        if (isDepth && desc.actual_length >= 16 && pktPtr[0] == 0x52 && pktPtr[1] == 0x42 &&
+                            (pktPtr[3] == 0x71 || pktPtr[3] == 0x72 || pktPtr[3] == 0x75)) {
+                            bool hasSecondTxn = false;
+                            if (desc.actual_length >= 1760) {
+                                for (int k = 960; k < 1760; k += 32) {
+                                    if (pktPtr[k] != 0) {
+                                        hasSecondTxn = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            int salvLen = hasSecondTxn ? 1760 : std::min(960, static_cast<int>(desc.actual_length));
+                            processIsoPacket(pktPtr, salvLen, true, true);
+                        }
                     } else if (desc.actual_length > 12 && desc.actual_length <= static_cast<unsigned int>(slotPktSize)) {
-                        processIsoPacket(pktPtr, static_cast<int>(desc.actual_length), isDepth);
+                        processIsoPacket(pktPtr, static_cast<int>(desc.actual_length), isDepth, false);
                     }
                     completed->iso_frame_desc[p].length = slotPktSize;
                     completed->iso_frame_desc[p].actual_length = 0;
@@ -682,20 +748,6 @@ static void usbIsoThreadMain() {
                               g_cntIsoErrors, g_lastPktLenSeen, inFlightCount, g_lastFlagSeen);
                 appendInitLog(sbuf);
                 g_diagStatLogs++;
-            }
-
-            // Jika 30fps menghasilkan 0 frame utuh & ribuan -EPROTO, uji turun ke 15fps (0x0014=0x000f) sekali
-            if (g_diagStatLogs == 3 && g_totalDepthFrames == 0 && g_cntIsoErrors > 1500 && !g_triedLowFps) {
-                g_triedLowFps = true;
-                appendInitLog("EPROTO tinggi & 0 frame -> uji turunkan Depth FPS ke 15fps (0x0014<=0x000f)...");
-                ps1080WriteReg(g_fd, 0x0006, 0x0000, true);
-                usleep(40000);
-                g_depthAsm.reset();
-                ps1080WriteReg(g_fd, 0x0014, 0x000F, true);
-                ps1080WriteReg(g_fd, 0x0006, 0x0002, true);
-                ps1080WriteReg(g_fd, 0x0017, 0x0000, true);
-                g_lastValidPktMs = nowMs();
-                lastRecoveryMs = g_lastValidPktMs;
             }
 
             g_cntDepthFrames = 0;
