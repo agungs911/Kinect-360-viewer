@@ -29,12 +29,13 @@ static constexpr int IR_RAW_HEIGHT = 488; // Kinect 360 IR mengirim 640x488 (8 b
 static constexpr int PIXELS = WIDTH * HEIGHT;
 static constexpr int IR_RAW_SIZE = WIDTH * IR_RAW_HEIGHT; // 312,320 byte
 static constexpr int DEPTH_PACKED_SIZE = 422400; // 640*480*11/8
-static constexpr int NUM_URBS_PER_EP = 24;
+static constexpr int NUM_URBS_PER_EP = 16;
 
 struct StreamAssembly {
     bool synced = false;
     uint8_t sofSeq = 0;
     uint8_t expectedSeq = 0;
+    int maxPktIdx = 0;
     int writePos = 0;
     int stride = 1748;
     int receivedPkts = 0;
@@ -52,6 +53,7 @@ struct StreamAssembly {
         synced = false;
         sofSeq = 0;
         expectedSeq = 0;
+        maxPktIdx = 0;
         writePos = 0;
         stride = 1748;
         receivedPkts = 0;
@@ -449,7 +451,7 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
     const int defaultStride = isDepth ? 1748 : 1908;
 
     auto commitDepthFrame = [&]() {
-        if (st.okPkts >= 20 || (!g_hasDepthBase && st.writePos >= 380000)) {
+        if (st.okPkts >= 10 || (!g_hasDepthBase && st.writePos >= 260000)) {
             std::memcpy(g_depthHoldBuf, g_depthWork, DEPTH_PACKED_SIZE);
             g_hasDepthBase = true;
         }
@@ -464,7 +466,7 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
 
     if (nibble == 0x01) {
         if (st.synced && isDepth) {
-            if (st.receivedPkts >= 55 && st.writePos >= 340000) {
+            if (st.receivedPkts >= 40 && st.writePos >= 240000) {
                 commitDepthFrame();
             } else {
                 g_cntDropped++;
@@ -492,6 +494,7 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
         }
         st.synced = true;
         st.sofSeq = seq;
+        st.maxPktIdx = 0;
         st.writePos = 0;
         st.receivedPkts = 1;
         st.okPkts = isSalvaged ? 0 : 1;
@@ -517,14 +520,17 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
     } else {
         if (!st.synced) return;
         int pktIdx = static_cast<int>(static_cast<uint8_t>(seq - st.sofSeq));
-        if (pktIdx <= 0 || pktIdx > 252) {
-            if (isDepth && st.receivedPkts >= 55 && st.writePos >= 340000) {
+        if (pktIdx <= 0 || pktIdx > 245 || (pktIdx + 8 < st.maxPktIdx)) {
+            if (isDepth && st.receivedPkts >= 35 && st.writePos >= 220000) {
                 commitDepthFrame();
             } else {
                 g_cntDropped++;
             }
             st.synced = false;
             return;
+        }
+        if (pktIdx > st.maxPktIdx) {
+            st.maxPktIdx = pktIdx;
         }
         uint8_t delta = static_cast<uint8_t>(seq - st.expectedSeq);
         if (delta > 0) st.deltaCount += static_cast<int>(delta);
@@ -564,7 +570,7 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
     if (nibble == 0x05) {
         bool validFrame = false;
         if (isDepth) {
-            validFrame = (st.receivedPkts >= 45 && st.writePos >= 340000 && st.writePos <= DEPTH_PACKED_SIZE + 2048);
+            validFrame = (st.receivedPkts >= 35 && st.writePos >= 220000 && st.writePos <= DEPTH_PACKED_SIZE + 2048);
         } else {
             validFrame = (st.receivedPkts >= 150 && st.writePos >= 280000);
         }
@@ -668,13 +674,9 @@ static void usbIsoThreadMain() {
             return okCount;
         };
 
-        // Coba 16 paket/URB (30.7 KB) untuk mengurangi celah penjadwalan ISO_ASAP; fallback ke 8 paket/URB bila kernel menolak
-        int usedPkts = 16;
-        int submitted = tryMode(16, 16);
-        if (submitted == 0) {
-            usedPkts = 8;
-            submitted = tryMode(8, NUM_URBS_PER_EP);
-        }
+        // Gunakan 8 paket/URB (15.36 KB, pas 1ms USB frame) x 16 URB = 128 slot agar pas 1 segmen ring xHCI
+        int usedPkts = 8;
+        int submitted = tryMode(8, NUM_URBS_PER_EP);
         char cbuf[128];
         std::snprintf(cbuf, sizeof(cbuf), "ISO_CFG pktsPerUrb=%d urbs=%d pktB=%d", usedPkts, submitted, clampedPkt);
         appendInitLog(cbuf);
@@ -762,6 +764,13 @@ static void usbIsoThreadMain() {
                             }
                             int salvLen = hasSecondTxn ? 1760 : std::min(960, static_cast<int>(desc.actual_length));
                             processIsoPacket(pktPtr, salvLen, true, true);
+                        } else if (isDepth && desc.actual_length >= 20 &&
+                                   pktPtr[4] == 0x52 && pktPtr[5] == 0x42 &&
+                                   pktPtr[6] == 0x00 && pktPtr[8] == 0x00 &&
+                                   (pktPtr[7] == 0x71 || pktPtr[7] == 0x72 || pktPtr[7] == 0x75)) {
+                            // Beberapa glitch OTG menyisipkan 4 byte sebelum header 'R','B'
+                            int salvLen = std::min(956, static_cast<int>(desc.actual_length) - 4);
+                            processIsoPacket(pktPtr + 4, salvLen, true, true);
                         }
                     } else if (desc.actual_length > 12 && desc.actual_length <= static_cast<unsigned int>(slotPktSize)) {
                         processIsoPacket(pktPtr, static_cast<int>(desc.actual_length), isDepth, false);
