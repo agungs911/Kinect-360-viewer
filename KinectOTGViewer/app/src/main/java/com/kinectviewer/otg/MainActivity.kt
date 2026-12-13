@@ -607,7 +607,8 @@ class MainActivity : AppCompatActivity() {
                             depthBitmap.copyPixelsFromBuffer(depthRgba)
                             renderDepthWithCachedOverlay()
                             val nowVision = System.currentTimeMillis()
-                            if (nowVision - lastVisionMs >= 120L) {
+                            val visionInterval = if (isRecordingMocap.get()) 150L else 240L
+                            if (nowVision - lastVisionMs >= visionInterval) {
                                 lastVisionMs = nowVision
                                 triggerAsyncVision(depthBitmap)
                             }
