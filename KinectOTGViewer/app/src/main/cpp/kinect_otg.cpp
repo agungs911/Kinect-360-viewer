@@ -29,7 +29,7 @@ static constexpr int IR_RAW_HEIGHT = 488; // Kinect 360 IR mengirim 640x488 (8 b
 static constexpr int PIXELS = WIDTH * HEIGHT;
 static constexpr int IR_RAW_SIZE = WIDTH * IR_RAW_HEIGHT; // 312,320 byte
 static constexpr int DEPTH_PACKED_SIZE = 422400; // 640*480*11/8
-static constexpr int NUM_URBS_PER_EP = 16;
+static constexpr int NUM_URBS_PER_EP = 24;
 
 struct StreamAssembly {
     bool synced = false;
@@ -584,11 +584,19 @@ static void usbIsoThreadMain() {
                     const auto& desc = completed->iso_frame_desc[p];
                     const uint8_t* pktPtr = base + p * slotPktSize;
                     if (desc.status != 0 && desc.actual_length >= 16 && pktPtr[0] == 0x52 && pktPtr[1] == 0x42 && g_diagErrRbLogs < 5) {
+                        int lastNZ = 0;
+                        int scanLim = std::min(slotPktSize, static_cast<int>(desc.actual_length));
+                        for (int k = scanLim - 1; k >= 0; --k) {
+                            if (pktPtr[k] != 0) {
+                                lastNZ = k;
+                                break;
+                            }
+                        }
                         char buf[180];
                         std::snprintf(buf, sizeof(buf),
-                                      "ERRRB#%d st=%d len=%u fl=0x%02x seq=%u b959=%02x b960=%02x b1747=%02x b1759=%02x b1760=%02x",
+                                      "ERRRB#%d st=%d len=%u fl=0x%02x seq=%u lastNZ=%d b960=%02x b1747=%02x",
                                       g_diagErrRbLogs + 1, static_cast<int>(desc.status), desc.actual_length,
-                                      pktPtr[3], pktPtr[5], pktPtr[959], pktPtr[960], pktPtr[1747], pktPtr[1759], pktPtr[1760]);
+                                      pktPtr[3], pktPtr[5], lastNZ, pktPtr[960], pktPtr[1747]);
                         appendInitLog(buf);
                         g_diagErrRbLogs++;
                     }
@@ -686,6 +694,8 @@ static void usbIsoThreadMain() {
                 ps1080WriteReg(g_fd, 0x0014, 0x000F, true);
                 ps1080WriteReg(g_fd, 0x0006, 0x0002, true);
                 ps1080WriteReg(g_fd, 0x0017, 0x0000, true);
+                g_lastValidPktMs = nowMs();
+                lastRecoveryMs = g_lastValidPktMs;
             }
 
             g_cntDepthFrames = 0;
