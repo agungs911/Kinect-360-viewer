@@ -79,6 +79,11 @@ static uint16_t g_tag = 1;
 static uint16_t g_depthMmLut[2048];
 static uint8_t g_depthWork[DEPTH_PACKED_SIZE];
 static uint8_t g_depthHoldBuf[DEPTH_PACKED_SIZE];
+static uint16_t g_depthWorkBytes[256];
+static uint16_t g_depthReadyBytes[256];
+static uint16_t g_depthScratchBytes[256];
+static int g_depthReadyStride = 1748;
+static int g_depthScratchStride = 1748;
 static bool g_hasDepthBase = false;
 static uint8_t g_irWork[IR_RAW_SIZE];
 static StreamAssembly g_depthAsm;
@@ -89,6 +94,7 @@ static uint8_t g_irReadyBuf[PIXELS];
 static uint8_t g_depthScratch[DEPTH_PACKED_SIZE];
 static uint8_t g_irScratch[PIXELS];
 static uint16_t g_depthUnpacked[PIXELS];
+static uint8_t g_depthFreshMask[PIXELS];
 static std::mutex g_frameMutex;
 static bool g_depthReady = false;
 static bool g_irReady = false;
@@ -144,6 +150,7 @@ static int g_diagErrRbLogs = 0;
 static int g_diagFrameLogs = 0;
 static int g_diagStatLogs = 0;
 static int g_totalDepthFrames = 0;
+static bool g_wantMidDiag = false;
 
 static long long nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -337,6 +344,45 @@ static void unpackDepth11Bit(const uint8_t* src, uint16_t* dst) {
     }
 }
 
+static void fillDepthGapsFromNeighbors(uint16_t* raw, const uint16_t* validBytes, int stride) {
+    if (stride < 1600 || stride > 1908) stride = 1748;
+    for (int i = 0; i < PIXELS; ++i) {
+        int b0 = (i * 11) >> 3;
+        int b1 = ((i * 11) + 10) >> 3;
+        int p0 = b0 / stride;
+        int off0 = b0 - p0 * stride;
+        int p1 = b1 / stride;
+        int off1 = b1 - p1 * stride;
+        bool f = (p0 < 256 && off0 < validBytes[p0]) && (p1 < 256 && off1 < validBytes[p1]);
+        g_depthFreshMask[i] = f ? 1 : 0;
+    }
+
+    for (int i = 0; i < PIXELS; ++i) {
+        if (g_depthFreshMask[i]) continue;
+        bool hasUp1 = (i >= WIDTH && g_depthFreshMask[i - WIDTH]);
+        bool hasDn1 = (i + WIDTH < PIXELS && g_depthFreshMask[i + WIDTH]);
+        if (hasUp1 && hasDn1) {
+            uint16_t u = raw[i - WIDTH] & 0x7FF;
+            uint16_t d = raw[i + WIDTH] & 0x7FF;
+            if (u > 0 && u < 2047 && d > 0 && d < 2047) {
+                raw[i] = static_cast<uint16_t>((u + d) >> 1);
+            } else if (u > 0 && u < 2047) {
+                raw[i] = u;
+            } else {
+                raw[i] = d;
+            }
+        } else if (hasUp1) {
+            raw[i] = raw[i - WIDTH];
+        } else if (hasDn1) {
+            raw[i] = raw[i + WIDTH];
+        } else if (i >= 2 * WIDTH && g_depthFreshMask[i - 2 * WIDTH]) {
+            raw[i] = raw[i - 2 * WIDTH];
+        } else if (i + 2 * WIDTH < PIXELS && g_depthFreshMask[i + 2 * WIDTH]) {
+            raw[i] = raw[i + 2 * WIDTH];
+        }
+    }
+}
+
 static void renderDepthRgba(const uint16_t* raw, uint8_t* rgbaOut) {
     for (int i = 0; i < PIXELS; ++i) {
         uint16_t mm = g_depthMmLut[raw[i] & 0x7FF];
@@ -402,23 +448,28 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
     const int capacity = isDepth ? DEPTH_PACKED_SIZE : IR_RAW_SIZE;
     const int defaultStride = isDepth ? 1748 : 1908;
 
+    auto commitDepthFrame = [&]() {
+        if (st.okPkts >= 20 || (!g_hasDepthBase && st.writePos >= 380000)) {
+            std::memcpy(g_depthHoldBuf, g_depthWork, DEPTH_PACKED_SIZE);
+            g_hasDepthBase = true;
+        }
+        std::lock_guard<std::mutex> lock(g_frameMutex);
+        std::memcpy(g_depthReadyBuf, g_depthWork, DEPTH_PACKED_SIZE);
+        std::memcpy(g_depthReadyBytes, g_depthWorkBytes, sizeof(g_depthWorkBytes));
+        g_depthReadyStride = st.stride;
+        g_depthReady = true;
+        g_cntDepthFrames++;
+        g_totalDepthFrames++;
+    };
+
     if (nibble == 0x01) {
         if (st.synced && isDepth) {
-            // Jika frame sebelumnya sudah mengumpulkan mayoritas paket tanpa EOF, tetap render agar FPS stabil
-            if (st.receivedPkts >= 150 && st.writePos >= 360000) {
-                std::memcpy(g_depthHoldBuf, g_depthWork, DEPTH_PACKED_SIZE);
-                g_hasDepthBase = true;
-                {
-                    std::lock_guard<std::mutex> lock(g_frameMutex);
-                    std::memcpy(g_depthReadyBuf, g_depthWork, DEPTH_PACKED_SIZE);
-                    g_depthReady = true;
-                    g_cntDepthFrames++;
-                    g_totalDepthFrames++;
-                }
+            if (st.receivedPkts >= 55 && st.writePos >= 340000) {
+                commitDepthFrame();
             } else {
                 g_cntDropped++;
             }
-            if (g_diagFrameLogs < 6) {
+            if (g_diagFrameLogs < 4 || g_wantMidDiag) {
                 char buf[180];
                 std::snprintf(buf, sizeof(buf),
                               "FRM#%d SOF_END pkts=%d(ok=%d,sv=%d) min=%d max=%d pos=%d",
@@ -426,11 +477,16 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
                               st.minOkLen, st.maxOkLen, st.writePos);
                 appendInitLog(buf);
                 g_diagFrameLogs++;
+                g_wantMidDiag = false;
             }
         }
-        // Start of Frame (SOF) — pertahankan dasar frame sebelumnya jika sudah ada agar bagian 800B yg kena EPROTO tetap terisi
-        if (isDepth && g_hasDepthBase) {
-            std::memcpy(workBuf, g_depthHoldBuf, capacity);
+        if (isDepth) {
+            std::memset(g_depthWorkBytes, 0, sizeof(g_depthWorkBytes));
+            if (g_hasDepthBase) {
+                std::memcpy(workBuf, g_depthHoldBuf, capacity);
+            } else {
+                std::memset(workBuf, 0, capacity);
+            }
         } else {
             std::memset(workBuf, 0, capacity);
         }
@@ -454,13 +510,20 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
         if (copy > 0) {
             std::memcpy(workBuf, payload, copy);
             st.writePos = copy;
+            if (isDepth) {
+                g_depthWorkBytes[0] = static_cast<uint16_t>(copy);
+            }
         }
     } else {
         if (!st.synced) return;
         int pktIdx = static_cast<int>(static_cast<uint8_t>(seq - st.sofSeq));
         if (pktIdx <= 0 || pktIdx > 252) {
+            if (isDepth && st.receivedPkts >= 55 && st.writePos >= 340000) {
+                commitDepthFrame();
+            } else {
+                g_cntDropped++;
+            }
             st.synced = false;
-            g_cntDropped++;
             return;
         }
         uint8_t delta = static_cast<uint8_t>(seq - st.expectedSeq);
@@ -488,6 +551,9 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
             int copy = std::min(plen, capacity - targetPos);
             if (copy > 0) {
                 std::memcpy(workBuf + targetPos, payload, copy);
+                if (isDepth && pktIdx < 256 && copy > g_depthWorkBytes[pktIdx]) {
+                    g_depthWorkBytes[pktIdx] = static_cast<uint16_t>(copy);
+                }
             }
             if (targetPos + plen > st.writePos) {
                 st.writePos = targetPos + plen;
@@ -498,13 +564,13 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
     if (nibble == 0x05) {
         bool validFrame = false;
         if (isDepth) {
-            validFrame = (st.receivedPkts >= 80 && st.writePos >= 380000 && st.writePos <= DEPTH_PACKED_SIZE + 2048);
+            validFrame = (st.receivedPkts >= 45 && st.writePos >= 340000 && st.writePos <= DEPTH_PACKED_SIZE + 2048);
         } else {
             validFrame = (st.receivedPkts >= 150 && st.writePos >= 280000);
         }
         st.synced = false;
 
-        if (isDepth && g_diagFrameLogs < 6) {
+        if (isDepth && (g_diagFrameLogs < 4 || g_wantMidDiag)) {
             uint16_t raw0 = ((g_depthWork[0] << 3) | (g_depthWork[1] >> 5)) & 0x7FF;
             int midByte = (DEPTH_PACKED_SIZE / 2 / 11) * 11;
             uint16_t rawC = ((g_depthWork[midByte] << 3) | (g_depthWork[midByte + 1] >> 5)) & 0x7FF;
@@ -516,20 +582,14 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
                           st.minOkLen, st.maxOkLen, st.eofLen, st.writePos, validFrame ? 1 : 0, raw0, rawC);
             appendInitLog(buf);
             g_diagFrameLogs++;
+            g_wantMidDiag = false;
         }
 
         if (validFrame) {
             if (isDepth) {
-                std::memcpy(g_depthHoldBuf, g_depthWork, DEPTH_PACKED_SIZE);
-                g_hasDepthBase = true;
-            }
-            std::lock_guard<std::mutex> lock(g_frameMutex);
-            if (isDepth) {
-                std::memcpy(g_depthReadyBuf, g_depthWork, DEPTH_PACKED_SIZE);
-                g_depthReady = true;
-                g_cntDepthFrames++;
-                g_totalDepthFrames++;
+                commitDepthFrame();
             } else {
+                std::lock_guard<std::mutex> lock(g_frameMutex);
                 std::memcpy(g_irReadyBuf, g_irWork, PIXELS);
                 g_irReady = true;
                 g_cntIrFrames++;
@@ -573,31 +633,51 @@ static void usbIsoThreadMain() {
     g_diagFrameLogs = 0;
     g_diagStatLogs = 0;
     g_totalDepthFrames = 0;
+    g_wantMidDiag = false;
+    std::memset(g_depthWorkBytes, 0, sizeof(g_depthWorkBytes));
+    std::memset(g_depthReadyBytes, 0, sizeof(g_depthReadyBytes));
 
     auto submitIsoEp = [&](uint8_t epAddr, int pktSize) {
         int clampedPkt = std::max(1920, std::min(3072, pktSize));
-        int pktsPerUrb = std::max(4, std::min(8, 16384 / clampedPkt)); // <= 16 KB
-        for (int i = 0; i < NUM_URBS_PER_EP; ++i) {
-            size_t urbSz = sizeof(usbdevfs_urb) + pktsPerUrb * sizeof(usbdevfs_iso_packet_desc);
-            auto* urb = static_cast<usbdevfs_urb*>(std::calloc(1, urbSz));
-            auto* buf = static_cast<uint8_t*>(std::calloc(1, clampedPkt * pktsPerUrb));
-            urb->type = USBDEVFS_URB_TYPE_ISO;
-            urb->flags = USBDEVFS_URB_ISO_ASAP;
-            urb->endpoint = epAddr;
-            urb->buffer = buf;
-            urb->buffer_length = clampedPkt * pktsPerUrb;
-            urb->number_of_packets = pktsPerUrb;
-            for (int p = 0; p < pktsPerUrb; ++p) {
-                urb->iso_frame_desc[p].length = clampedPkt;
+        auto tryMode = [&](int pktsPerUrb, int numUrbs) -> int {
+            int okCount = 0;
+            for (int i = 0; i < numUrbs; ++i) {
+                size_t urbSz = sizeof(usbdevfs_urb) + pktsPerUrb * sizeof(usbdevfs_iso_packet_desc);
+                auto* urb = static_cast<usbdevfs_urb*>(std::calloc(1, urbSz));
+                auto* buf = static_cast<uint8_t*>(std::calloc(1, clampedPkt * pktsPerUrb));
+                urb->type = USBDEVFS_URB_TYPE_ISO;
+                urb->flags = USBDEVFS_URB_ISO_ASAP;
+                urb->endpoint = epAddr;
+                urb->buffer = buf;
+                urb->buffer_length = clampedPkt * pktsPerUrb;
+                urb->number_of_packets = pktsPerUrb;
+                for (int p = 0; p < pktsPerUrb; ++p) {
+                    urb->iso_frame_desc[p].length = clampedPkt;
+                }
+                if (ioctl(g_fd, USBDEVFS_SUBMITURB, urb) == 0) {
+                    slots.push_back(UrbSlot{urb, buf, clampedPkt, pktsPerUrb, true});
+                    inFlightCount++;
+                    okCount++;
+                } else {
+                    std::free(buf);
+                    std::free(urb);
+                    if (i == 0) return 0;
+                    break;
+                }
             }
-            if (ioctl(g_fd, USBDEVFS_SUBMITURB, urb) == 0) {
-                slots.push_back(UrbSlot{urb, buf, clampedPkt, pktsPerUrb, true});
-                inFlightCount++;
-            } else {
-                std::free(buf);
-                std::free(urb);
-            }
+            return okCount;
+        };
+
+        // Coba 16 paket/URB (30.7 KB) untuk mengurangi celah penjadwalan ISO_ASAP; fallback ke 8 paket/URB bila kernel menolak
+        int usedPkts = 16;
+        int submitted = tryMode(16, 16);
+        if (submitted == 0) {
+            usedPkts = 8;
+            submitted = tryMode(8, NUM_URBS_PER_EP);
         }
+        char cbuf[128];
+        std::snprintf(cbuf, sizeof(cbuf), "ISO_CFG pktsPerUrb=%d urbs=%d pktB=%d", usedPkts, submitted, clampedPkt);
+        appendInitLog(cbuf);
     };
 
     // Fokus Depth 11-bit di EP 0x82
@@ -748,6 +828,9 @@ static void usbIsoThreadMain() {
                               g_cntIsoErrors, g_lastPktLenSeen, inFlightCount, g_lastFlagSeen);
                 appendInitLog(sbuf);
                 g_diagStatLogs++;
+                if (g_diagStatLogs == 2 || g_diagStatLogs == 6) {
+                    g_wantMidDiag = true;
+                }
             }
 
             g_cntDepthFrames = 0;
@@ -912,6 +995,8 @@ Java_com_kinectviewer_otg_MainActivity_nativePollDepth(
         std::lock_guard<std::mutex> lock(g_frameMutex);
         if (allowDepth && g_depthReady) {
             std::memcpy(g_depthScratch, g_depthReadyBuf, DEPTH_PACKED_SIZE);
+            std::memcpy(g_depthScratchBytes, g_depthReadyBytes, sizeof(g_depthReadyBytes));
+            g_depthScratchStride = g_depthReadyStride;
             g_depthReady = false;
             copyDepth = true;
         }
@@ -921,6 +1006,7 @@ Java_com_kinectviewer_otg_MainActivity_nativePollDepth(
         auto* out = static_cast<uint8_t*>(env->GetDirectBufferAddress(depthBuf));
         if (out) {
             unpackDepth11Bit(g_depthScratch, g_depthUnpacked);
+            fillDepthGapsFromNeighbors(g_depthUnpacked, g_depthScratchBytes, g_depthScratchStride);
             renderDepthRgba(g_depthUnpacked, out);
             return 1;
         }
