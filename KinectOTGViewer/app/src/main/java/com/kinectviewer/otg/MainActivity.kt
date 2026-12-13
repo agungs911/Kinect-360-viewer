@@ -475,7 +475,7 @@ class MainActivity : AppCompatActivity() {
                     var hasIsoIn = false
                     for (e in 0 until intf.endpointCount) {
                         val ep = intf.getEndpoint(e)
-                        descSb.append("[ep=0x${ep.address.toString(16)} type=${ep.type} rawMax=${ep.maxPacketSize}] ")
+                        descSb.append("[ep=0x${ep.address.toString(16)} type=${ep.type} rawMax=${ep.maxPacketSize} int=${ep.interval}] ")
                         if (ep.type == UsbConstants.USB_ENDPOINT_XFER_ISOC &&
                             ep.direction == UsbConstants.USB_DIR_IN &&
                             ep.maxPacketSize > 0
@@ -521,12 +521,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                javaAltSelected = if (activeAltSetting > 0) {
-                    conn.setInterface(isoInterface)
-                } else {
-                    // Alt 0 sudah aktif otomatis oleh claimInterface; jangan kirim SET_INTERFACE(0,1) yg tidak ada
-                    true
-                }
+                javaAltSelected = conn.setInterface(isoInterface)
             } else {
                 javaAltSelected = false
             }
