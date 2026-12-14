@@ -607,10 +607,10 @@ class MainActivity : AppCompatActivity() {
                             depthBitmap.copyPixelsFromBuffer(depthRgba)
                             renderDepthWithCachedOverlay()
                             val nowVision = System.currentTimeMillis()
-                            val visionInterval = if (isRecordingMocap.get()) 150L else 240L
+                            val visionInterval = if (isRecordingMocap.get()) 180L else 450L
                             if (nowVision - lastVisionMs >= visionInterval) {
                                 lastVisionMs = nowVision
-                                triggerAsyncVision(depthBitmap)
+                                triggerAsyncVision(depthBitmap, skipFace = true)
                             }
                         } finally {
                             depthUiPending.set(false)
@@ -1152,38 +1152,37 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "Data Mocap JSON disalin ke clipboard", Toast.LENGTH_SHORT).show()
     }
 
-    private fun triggerAsyncVision(sourceBitmap: Bitmap) {
+    private fun triggerAsyncVision(sourceBitmap: Bitmap, skipFace: Boolean = false) {
         if (!isVisionBusy.compareAndSet(false, true)) return
         visionWorkCanvas.drawBitmap(sourceBitmap, 0f, 0f, null)
         val image = InputImage.fromBitmap(visionWorkBitmap, 0)
+        val pairs = listOf(
+            PoseLandmark.LEFT_SHOULDER to PoseLandmark.RIGHT_SHOULDER,
+            PoseLandmark.LEFT_SHOULDER to PoseLandmark.LEFT_ELBOW,
+            PoseLandmark.LEFT_ELBOW to PoseLandmark.LEFT_WRIST,
+            PoseLandmark.RIGHT_SHOULDER to PoseLandmark.RIGHT_ELBOW,
+            PoseLandmark.RIGHT_ELBOW to PoseLandmark.RIGHT_WRIST,
+            PoseLandmark.LEFT_SHOULDER to PoseLandmark.LEFT_HIP,
+            PoseLandmark.RIGHT_SHOULDER to PoseLandmark.RIGHT_HIP,
+            PoseLandmark.LEFT_HIP to PoseLandmark.RIGHT_HIP,
+            PoseLandmark.LEFT_HIP to PoseLandmark.LEFT_KNEE,
+            PoseLandmark.LEFT_KNEE to PoseLandmark.LEFT_ANKLE,
+            PoseLandmark.RIGHT_HIP to PoseLandmark.RIGHT_KNEE,
+            PoseLandmark.RIGHT_KNEE to PoseLandmark.RIGHT_ANKLE
+        )
         poseDetector.process(image).addOnSuccessListener { pose ->
             captureMocapFrameIfActive(pose)
-            faceDetector.process(image).addOnSuccessListener { faces ->
-                val pairs = listOf(
-                    PoseLandmark.LEFT_SHOULDER to PoseLandmark.RIGHT_SHOULDER,
-                    PoseLandmark.LEFT_SHOULDER to PoseLandmark.LEFT_ELBOW,
-                    PoseLandmark.LEFT_ELBOW to PoseLandmark.LEFT_WRIST,
-                    PoseLandmark.RIGHT_SHOULDER to PoseLandmark.RIGHT_ELBOW,
-                    PoseLandmark.RIGHT_ELBOW to PoseLandmark.RIGHT_WRIST,
-                    PoseLandmark.LEFT_SHOULDER to PoseLandmark.LEFT_HIP,
-                    PoseLandmark.RIGHT_SHOULDER to PoseLandmark.RIGHT_HIP,
-                    PoseLandmark.LEFT_HIP to PoseLandmark.RIGHT_HIP,
-                    PoseLandmark.LEFT_HIP to PoseLandmark.LEFT_KNEE,
-                    PoseLandmark.LEFT_KNEE to PoseLandmark.LEFT_ANKLE,
-                    PoseLandmark.RIGHT_HIP to PoseLandmark.RIGHT_KNEE,
-                    PoseLandmark.RIGHT_KNEE to PoseLandmark.RIGHT_ANKLE
-                )
-                val bones = ArrayList<FloatArray>(pairs.size)
-                for ((aType, bType) in pairs) {
-                    val a = pose.getPoseLandmark(aType)
-                    val b = pose.getPoseLandmark(bType)
-                    if (a != null && b != null) {
-                        bones.add(floatArrayOf(a.position.x, a.position.y, b.position.x, b.position.y))
-                    }
+            val bones = ArrayList<FloatArray>(pairs.size)
+            for ((aType, bType) in pairs) {
+                val a = pose.getPoseLandmark(aType)
+                val b = pose.getPoseLandmark(bType)
+                if (a != null && b != null) {
+                    bones.add(floatArrayOf(a.position.x, a.position.y, b.position.x, b.position.y))
                 }
-                val joints = pose.allPoseLandmarks.map { floatArrayOf(it.position.x, it.position.y) }
-                val faceRects = faces.map { it.boundingBox }
-                latestOverlay = OverlaySnapshot(bones, joints, faceRects)
+            }
+            val joints = pose.allPoseLandmarks.map { floatArrayOf(it.position.x, it.position.y) }
+            if (skipFace) {
+                latestOverlay = OverlaySnapshot(bones, joints, emptyList())
                 if (!isRecordingMocap.get()) {
                     val frameCnt: Int
                     synchronized(mocapLock) { frameCnt = mocapFrames.size }
@@ -1191,8 +1190,21 @@ class MainActivity : AppCompatActivity() {
                         mocapStatusText.text = "Mocap siap · ${frameCnt} frame tersimpan · Sendi aktif: ${joints.size}"
                     }
                 }
-            }.addOnCompleteListener {
                 isVisionBusy.set(false)
+            } else {
+                faceDetector.process(image).addOnSuccessListener { faces ->
+                    val faceRects = faces.map { it.boundingBox }
+                    latestOverlay = OverlaySnapshot(bones, joints, faceRects)
+                    if (!isRecordingMocap.get()) {
+                        val frameCnt: Int
+                        synchronized(mocapLock) { frameCnt = mocapFrames.size }
+                        runOnUiThread {
+                            mocapStatusText.text = "Mocap siap · ${frameCnt} frame tersimpan · Sendi aktif: ${joints.size}"
+                        }
+                    }
+                }.addOnCompleteListener {
+                    isVisionBusy.set(false)
+                }
             }
         }.addOnFailureListener {
             isVisionBusy.set(false)
