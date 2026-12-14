@@ -419,12 +419,28 @@ static void fillDepthGapsFromNeighbors(uint16_t* raw, const uint16_t* startBytes
     for (int i = 0; i < PIXELS; ++i) {
         uint16_t curV = raw[i] & 0x7FF;
         if (curV != 0) {
-            if (curV == 2047 && !g_depthFreshMask[i] &&
-                i >= WIDTH && i + WIDTH < PIXELS &&
-                g_depthFreshMask[i - WIDTH] && g_depthFreshMask[i + WIDTH]) {
-                uint16_t u = raw[i - WIDTH] & 0x7FF;
-                uint16_t d = raw[i + WIDTH] & 0x7FF;
-                if (u > 0 && u < 2047 && d > 0 && d < 2047) {
+            if (curV == 2047 && !g_depthFreshMask[i]) {
+                uint16_t u = 0, d = 0;
+                bool hasFresh = false;
+                for (int dy = 1; dy <= 2; ++dy) {
+                    int off = dy * WIDTH;
+                    if (u == 0 && i >= off) {
+                        uint16_t v = raw[i - off] & 0x7FF;
+                        if (v > 0 && v < 2047) {
+                            u = v;
+                            if (g_depthFreshMask[i - off]) hasFresh = true;
+                        }
+                    }
+                    if (d == 0 && i + off < PIXELS) {
+                        uint16_t v = raw[i + off] & 0x7FF;
+                        if (v > 0 && v < 2047) {
+                            d = v;
+                            if (g_depthFreshMask[i + off]) hasFresh = true;
+                        }
+                    }
+                    if (u != 0 && d != 0) break;
+                }
+                if (hasFresh && u != 0 && d != 0) {
                     raw[i] = static_cast<uint16_t>((u + d) >> 1);
                 }
             }
@@ -982,48 +998,38 @@ static void usbIsoThreadMain() {
                         }
                     }
                 }
-                if (du == 2 && ds == 1 && lastRbLen == 960) {
-                    for (int idx = 0; idx < 8; ++idx) {
-                        auto& slot800 = pending800[idx];
-                        if (slot800.valid && slot800.uframe == lastRbUframe + 1) {
-                            processDepthTail800(slot800.data, 800, lastRbSeq);
-                            slot800.valid = false;
-                        }
+                int gap800Count = 0;
+                for (int idx = 0; idx < 8; ++idx) {
+                    if (pending800[idx].valid && pending800[idx].uframe > lastRbUframe && pending800[idx].uframe < curUframe) {
+                        gap800Count++;
                     }
-                } else if (ds == 2 && du >= 2 && du <= 8) {
-                    int matchCount = 0;
-                    int matchIdx = -1;
-                    for (int idx = 0; idx < 8; ++idx) {
-                        if (pending800[idx].valid && pending800[idx].uframe > lastRbUframe && pending800[idx].uframe < curUframe) {
-                            matchCount++;
-                            matchIdx = idx;
-                        }
+                }
+                for (int idx = 0; idx < 8; ++idx) {
+                    auto& slot800 = pending800[idx];
+                    if (!slot800.valid || slot800.uframe <= lastRbUframe || slot800.uframe >= curUframe) continue;
+                    long long off = slot800.uframe - lastRbUframe;
+                    int dSeq = -1;
+                    if (du == 2 && ds == 1 && lastRbLen == 960 && off == 1) {
+                        dSeq = 0;
+                    } else if (ds == 2 && du >= 2 && du <= 8 && gap800Count == 1) {
+                        dSeq = 1;
+                    } else if (du - ds == 2 && du >= 4 && du <= 12 && off >= 3) {
+                        int candidate = ds - static_cast<int>(curUframe - slot800.uframe);
+                        if (candidate > 0 && candidate < ds) dSeq = candidate;
+                    } else if ((du - off) == 1 && off >= 6 && (du - ds) >= 2 && (du - ds) <= 4 && ds >= 4 && ds <= 10) {
+                        dSeq = ds - 1;
+                    } else if (off == 3 && ((du - ds) == 4 || (du - ds) == 6) && ds >= 3 && ds <= 10) {
+                        dSeq = 1;
+                    } else if (ds >= 3 && ds <= 6 && du == 2LL * ds) {
+                        int candidate = ((off & 3LL) == 3LL) ? static_cast<int>(2 * (off >> 2) + 1)
+                                      : (((off & 3LL) == 0LL && off > 0) ? static_cast<int>(2 * (off >> 2)) : -1);
+                        if (candidate > 0 && candidate < ds) dSeq = candidate;
+                    } else if (du >= 2 && du <= 8 && ds == static_cast<int>(du)) {
+                        dSeq = static_cast<int>(off);
                     }
-                    if (matchCount == 1 && matchIdx >= 0) {
-                        processDepthTail800(pending800[matchIdx].data, 800, static_cast<uint8_t>(lastRbSeq + 1));
-                        pending800[matchIdx].valid = false;
-                    }
-                } else if (ds >= 3 && ds <= 6 && du == 2LL * ds) {
-                    for (int idx = 0; idx < 8; ++idx) {
-                        auto& slot800 = pending800[idx];
-                        if (slot800.valid && slot800.uframe > lastRbUframe && slot800.uframe < curUframe) {
-                            long long off = slot800.uframe - lastRbUframe;
-                            int dSeq = ((off & 3LL) == 3LL) ? static_cast<int>(2 * (off >> 2) + 1)
-                                     : (((off & 3LL) == 0LL && off > 0) ? static_cast<int>(2 * (off >> 2)) : -1);
-                            if (dSeq > 0 && dSeq < ds) {
-                                processDepthTail800(slot800.data, 800, static_cast<uint8_t>(lastRbSeq + dSeq));
-                                slot800.valid = false;
-                            }
-                        }
-                    }
-                } else if (du >= 2 && du <= 8 && ds == static_cast<int>(du)) {
-                    for (int idx = 0; idx < 8; ++idx) {
-                        auto& slot800 = pending800[idx];
-                        if (slot800.valid && slot800.uframe > lastRbUframe && slot800.uframe < curUframe) {
-                            uint8_t pSeq = static_cast<uint8_t>(lastRbSeq + (slot800.uframe - lastRbUframe));
-                            processDepthTail800(slot800.data, 800, pSeq);
-                            slot800.valid = false;
-                        }
+                    if (dSeq >= 0) {
+                        processDepthTail800(slot800.data, 800, static_cast<uint8_t>(lastRbSeq + dSeq));
+                        slot800.valid = false;
                     }
                 }
             }
