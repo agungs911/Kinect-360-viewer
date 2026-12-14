@@ -184,6 +184,7 @@ static int g_n800Matched = 0;
 static int g_n800BandSum[6]{};
 static int g_eofSpanHist[4]{};
 static int g_m800Logs = 0;
+static int g_m800960Logs = 0;
 static bool g_slotDiagPrinted = false;
 
 static long long nowMs() {
@@ -416,7 +417,19 @@ static void fillDepthGapsFromNeighbors(uint16_t* raw, const uint16_t* startBytes
     }
 
     for (int i = 0; i < PIXELS; ++i) {
-        if ((raw[i] & 0x7FF) != 0) continue;
+        uint16_t curV = raw[i] & 0x7FF;
+        if (curV != 0) {
+            if (curV == 2047 && !g_depthFreshMask[i] &&
+                i >= WIDTH && i + WIDTH < PIXELS &&
+                g_depthFreshMask[i - WIDTH] && g_depthFreshMask[i + WIDTH]) {
+                uint16_t u = raw[i - WIDTH] & 0x7FF;
+                uint16_t d = raw[i + WIDTH] & 0x7FF;
+                if (u > 0 && u < 2047 && d > 0 && d < 2047) {
+                    raw[i] = static_cast<uint16_t>((u + d) >> 1);
+                }
+            }
+            continue;
+        }
         bool hasUp1 = (i >= WIDTH && g_depthFreshMask[i - WIDTH]);
         bool hasDn1 = (i + WIDTH < PIXELS && g_depthFreshMask[i + WIDTH]);
         if (hasUp1 && hasDn1) {
@@ -673,7 +686,7 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
             }
         }
         int pktIdx = static_cast<int>(static_cast<uint8_t>(seq - st.sofSeq));
-        bool frameTimedOut = (isDepth && (nowMs() - st.sofMs) > 38);
+        bool frameTimedOut = (isDepth && (nowMs() - st.sofMs) > 34);
         if (frameTimedOut || pktIdx <= 0 || pktIdx > 245 || (pktIdx + 8 < st.maxPktIdx)) {
             if (isDepth && st.receivedPkts >= 18 && st.writePos >= 180000) {
                 commitDepthFrame();
@@ -862,6 +875,7 @@ static void usbIsoThreadMain() {
     g_slotRsnCount = 0;
     g_n800Matched = 0;
     g_m800Logs = 0;
+    g_m800960Logs = 0;
     g_slotDiagPrinted = false;
     std::memset(g_depthWorkStart, 0, sizeof(g_depthWorkStart));
     std::memset(g_depthWorkEnd, 0, sizeof(g_depthWorkEnd));
@@ -943,17 +957,27 @@ static void usbIsoThreadMain() {
             if (curNibble != 0x01 && g_depthAsm.synced && lastRbValid) {
                 long long du = curUframe - lastRbUframe;
                 int ds = static_cast<int>(static_cast<uint8_t>(curSeq - lastRbSeq));
-                if (g_m800Logs < 12 && du >= 2 && du <= 12) {
+                if (du >= 2 && du <= 12) {
                     for (int idx = 0; idx < 8; ++idx) {
                         const auto& slot800 = pending800[idx];
                         if (slot800.valid && slot800.uframe > lastRbUframe && slot800.uframe < curUframe) {
-                            char mbuf[160];
-                            std::snprintf(mbuf, sizeof(mbuf),
-                                          "M800#%d du=%lld ds=%d off=%lld lLen=%d lSt=%d cSt=%d fl=0x%02x h=%02x%02x",
-                                          g_m800Logs + 1, du, ds, slot800.uframe - lastRbUframe,
-                                          lastRbLen, lastRbSt, usbSt, rbPtr[3], slot800.data[0], slot800.data[1]);
-                            appendInitLog(mbuf);
-                            g_m800Logs++;
+                            if (g_m800Logs < 12) {
+                                char mbuf[160];
+                                std::snprintf(mbuf, sizeof(mbuf),
+                                              "M800#%d du=%lld ds=%d off=%lld lLen=%d lSt=%d cSt=%d fl=0x%02x h=%02x%02x",
+                                              g_m800Logs + 1, du, ds, slot800.uframe - lastRbUframe,
+                                              lastRbLen, lastRbSt, usbSt, rbPtr[3], slot800.data[0], slot800.data[1]);
+                                appendInitLog(mbuf);
+                                g_m800Logs++;
+                            } else if (lastRbLen == 960 && g_m800960Logs < 6) {
+                                char mbuf[160];
+                                std::snprintf(mbuf, sizeof(mbuf),
+                                              "M800_960#%d du=%lld ds=%d off=%lld lSt=%d cSt=%d fl=0x%02x h=%02x%02x",
+                                              g_m800960Logs + 1, du, ds, slot800.uframe - lastRbUframe,
+                                              lastRbSt, usbSt, rbPtr[3], slot800.data[0], slot800.data[1]);
+                                appendInitLog(mbuf);
+                                g_m800960Logs++;
+                            }
                             break;
                         }
                     }
@@ -964,6 +988,32 @@ static void usbIsoThreadMain() {
                         if (slot800.valid && slot800.uframe == lastRbUframe + 1) {
                             processDepthTail800(slot800.data, 800, lastRbSeq);
                             slot800.valid = false;
+                        }
+                    }
+                } else if (ds == 2 && du >= 2 && du <= 8) {
+                    int matchCount = 0;
+                    int matchIdx = -1;
+                    for (int idx = 0; idx < 8; ++idx) {
+                        if (pending800[idx].valid && pending800[idx].uframe > lastRbUframe && pending800[idx].uframe < curUframe) {
+                            matchCount++;
+                            matchIdx = idx;
+                        }
+                    }
+                    if (matchCount == 1 && matchIdx >= 0) {
+                        processDepthTail800(pending800[matchIdx].data, 800, static_cast<uint8_t>(lastRbSeq + 1));
+                        pending800[matchIdx].valid = false;
+                    }
+                } else if (ds >= 3 && ds <= 6 && du == 2LL * ds) {
+                    for (int idx = 0; idx < 8; ++idx) {
+                        auto& slot800 = pending800[idx];
+                        if (slot800.valid && slot800.uframe > lastRbUframe && slot800.uframe < curUframe) {
+                            long long off = slot800.uframe - lastRbUframe;
+                            int dSeq = ((off & 3LL) == 3LL) ? static_cast<int>(2 * (off >> 2) + 1)
+                                     : (((off & 3LL) == 0LL && off > 0) ? static_cast<int>(2 * (off >> 2)) : -1);
+                            if (dSeq > 0 && dSeq < ds) {
+                                processDepthTail800(slot800.data, 800, static_cast<uint8_t>(lastRbSeq + dSeq));
+                                slot800.valid = false;
+                            }
                         }
                     }
                 } else if (du >= 2 && du <= 8 && ds == static_cast<int>(du)) {
