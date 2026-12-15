@@ -191,6 +191,8 @@ static int g_slotMapCount = 0;
 static char g_slotMapBuf[240]{};
 static int g_slotMapPos = 0;
 static bool g_slotDiagPrinted = false;
+static bool g_bandRawPrinted = false;
+static int g_eofDiagLogs = 0;
 
 static long long nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -427,7 +429,7 @@ static void fillDepthGapsFromNeighbors(uint16_t* raw, const uint16_t* startBytes
             if (curV == 2047 && !g_depthFreshMask[i]) {
                 uint16_t u = 0, d = 0;
                 bool hasFresh = false;
-                for (int dy = 1; dy <= 2; ++dy) {
+                for (int dy = 1; dy <= 4; ++dy) {
                     int off = dy * WIDTH;
                     if (u == 0 && i >= off) {
                         uint16_t v = raw[i - off] & 0x7FF;
@@ -473,20 +475,25 @@ static void fillDepthGapsFromNeighbors(uint16_t* raw, const uint16_t* startBytes
             raw[i] = raw[i + WIDTH];
             continue;
         }
-        for (int dy = 2; dy <= 4; ++dy) {
+        uint16_t u = 0, d = 0;
+        for (int dy = 2; dy <= 5; ++dy) {
             int off = dy * WIDTH;
-            if (i >= off && g_depthFreshMask[i - off]) {
-                raw[i] = raw[i - off];
-                break;
+            if (u == 0 && i >= off && g_depthFreshMask[i - off]) {
+                u = raw[i - off] & 0x7FF;
             }
-            if (i + off < PIXELS && g_depthFreshMask[i + off]) {
-                raw[i] = raw[i + off];
-                break;
+            if (d == 0 && i + off < PIXELS && g_depthFreshMask[i + off]) {
+                d = raw[i + off] & 0x7FF;
             }
+            if (u != 0 && d != 0) break;
+        }
+        if (u > 0 && u < 2047 && d > 0 && d < 2047) {
+            raw[i] = static_cast<uint16_t>((u + d) >> 1);
+        } else if (u != 0 && d != 0) {
+            raw[i] = (u < 2047) ? u : d;
         }
     }
 
-    // Pass 2: isi celah baris yang masih benar-benar 0 dari tetangga ±10 baris (cepat & tidak melebar berlebihan)
+    // Pass 2: hanya jembatan celah internal (harus ada tetangga valid di atas DAN bawah <= 10 baris agar tepi bawah tidak melebar kotak)
     for (int i = 0; i < PIXELS; ++i) {
         g_depthFreshMask[i] = ((raw[i] & 0x7FF) != 0) ? 1 : 0;
     }
@@ -504,12 +511,12 @@ static void fillDepthGapsFromNeighbors(uint16_t* raw, const uint16_t* startBytes
             }
             if (upVal != 0 && dnVal != 0) break;
         }
-        if (upVal > 0 && upVal < 2047 && dnVal > 0 && dnVal < 2047) {
-            raw[i] = static_cast<uint16_t>((upVal + dnVal) >> 1);
-        } else if (upVal != 0) {
-            raw[i] = upVal;
-        } else if (dnVal != 0) {
-            raw[i] = dnVal;
+        if (upVal != 0 && dnVal != 0) {
+            if (upVal < 2047 && dnVal < 2047) {
+                raw[i] = static_cast<uint16_t>((upVal + dnVal) >> 1);
+            } else {
+                raw[i] = (upVal < 2047) ? upVal : dnVal;
+            }
         }
     }
 }
@@ -707,7 +714,7 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
             }
         }
         int pktIdx = static_cast<int>(static_cast<uint8_t>(seq - st.sofSeq));
-        bool frameTimedOut = (isDepth && (nowMs() - st.sofMs) > 34);
+        bool frameTimedOut = (isDepth && (nowMs() - st.sofMs) > 46);
         if (frameTimedOut || pktIdx <= 0 || pktIdx > 245 || (pktIdx + 8 < st.maxPktIdx)) {
             if (isDepth && st.receivedPkts >= 10 && st.writePos >= 140000) {
                 commitDepthFrame();
@@ -776,6 +783,15 @@ static void processIsoPacket(const uint8_t* data, int len, bool isDepth, bool is
             if (!g_slotDiagPrinted) {
                 int spb = (seqSpan < 140) ? 0 : (seqSpan < 180 ? 1 : (seqSpan < 216 ? 2 : 3));
                 g_eofSpanHist[spb]++;
+            }
+            if (g_eofDiagLogs < 3) {
+                char ebuf[160];
+                std::snprintf(ebuf, sizeof(ebuf),
+                              "EOF#%d sof=%u eof=%u span=%d realSof=%d dt=%lld eofB=%d pos=%d",
+                              g_eofDiagLogs + 1, st.sofSeq, seq, seqSpan, st.hasRealSof ? 1 : 0,
+                              nowMs() - st.sofMs, st.eofLen, st.writePos);
+                appendInitLog(ebuf);
+                g_eofDiagLogs++;
             }
             if (g_diagFrameLogs < 4 || g_wantMidDiag) {
                 uint16_t raw0 = ((g_depthWork[0] << 3) | (g_depthWork[1] >> 5)) & 0x7FF;
@@ -902,6 +918,8 @@ static void usbIsoThreadMain() {
     g_slotMapCount = 0;
     g_slotMapPos = 0;
     g_slotDiagPrinted = false;
+    g_bandRawPrinted = false;
+    g_eofDiagLogs = 0;
     std::memset(g_depthWorkStart, 0, sizeof(g_depthWorkStart));
     std::memset(g_depthWorkEnd, 0, sizeof(g_depthWorkEnd));
     std::memset(g_depthReadyStart, 0, sizeof(g_depthReadyStart));
@@ -966,7 +984,7 @@ static void usbIsoThreadMain() {
     auto lastStatTick = std::chrono::steady_clock::now();
     long long lastRecoveryMs = nowMs();
     long long uframeCounter = 0;
-    Pending800 pending800[8]{};
+    Pending800 pending800[16]{};
     int pendingWriteIdx = 0;
     bool lastRbValid = false;
     long long lastRbUframe = 0;
@@ -982,8 +1000,8 @@ static void usbIsoThreadMain() {
             if (curNibble != 0x01 && g_depthAsm.synced && lastRbValid) {
                 long long du = curUframe - lastRbUframe;
                 int ds = static_cast<int>(static_cast<uint8_t>(curSeq - lastRbSeq));
-                if (du >= 2 && du <= 12) {
-                    for (int idx = 0; idx < 8; ++idx) {
+                if (du >= 2 && du <= 16) {
+                    for (int idx = 0; idx < 16; ++idx) {
                         const auto& slot800 = pending800[idx];
                         if (slot800.valid && slot800.uframe > lastRbUframe && slot800.uframe < curUframe) {
                             if (g_m800Logs < 12) {
@@ -1008,21 +1026,21 @@ static void usbIsoThreadMain() {
                     }
                 }
                 int gap800Count = 0;
-                for (int idx = 0; idx < 8; ++idx) {
+                for (int idx = 0; idx < 16; ++idx) {
                     if (pending800[idx].valid && pending800[idx].uframe > lastRbUframe && pending800[idx].uframe < curUframe) {
                         gap800Count++;
                     }
                 }
-                for (int idx = 0; idx < 8; ++idx) {
+                for (int idx = 0; idx < 16; ++idx) {
                     auto& slot800 = pending800[idx];
                     if (!slot800.valid || slot800.uframe <= lastRbUframe || slot800.uframe >= curUframe) continue;
                     long long off = slot800.uframe - lastRbUframe;
                     int dSeq = -1;
-                    if (du == 2 && ds == 1 && lastRbLen == 960 && off == 1) {
+                    if (off == 1 && lastRbLen == 960 && du >= 2 && du <= 16) {
                         dSeq = 0;
                     } else if (ds == 2 && du >= 2 && du <= 8 && gap800Count == 1) {
                         dSeq = 1;
-                    } else if (du - ds == 2 && du >= 4 && du <= 12 && off >= 3) {
+                    } else if (du - ds == 2 && du >= 4 && du <= 16 && off >= 3) {
                         int candidate = ds - static_cast<int>(curUframe - slot800.uframe);
                         if (candidate > 0 && candidate < ds) dSeq = candidate;
                     } else if ((du - off) == 1 && off >= 6 && (du - ds) >= 2 && (du - ds) <= 4 && ds >= 4 && ds <= 10) {
@@ -1030,9 +1048,13 @@ static void usbIsoThreadMain() {
                     } else if (off == 3 && ((du - ds) == 4 || (du - ds) == 6) && ds >= 3 && ds <= 10) {
                         dSeq = 1;
                     } else if (ds >= 3 && ds <= 6 && du == 2LL * ds) {
-                        int candidate = ((off & 3LL) == 3LL) ? static_cast<int>(2 * (off >> 2) + 1)
-                                      : (((off & 3LL) == 0LL && off > 0) ? static_cast<int>(2 * (off >> 2)) : -1);
-                        if (candidate > 0 && candidate < ds) dSeq = candidate;
+                        if (off == du - 2) {
+                            dSeq = ds - 1;
+                        } else {
+                            int candidate = ((off & 3LL) == 3LL) ? static_cast<int>(2 * (off >> 2) + 1)
+                                          : (((off & 3LL) == 0LL && off > 0) ? static_cast<int>(2 * (off >> 2)) : -1);
+                            if (candidate > 0 && candidate < ds) dSeq = candidate;
+                        }
                     } else if (du >= 2 && du <= 8 && ds == static_cast<int>(du)) {
                         dSeq = static_cast<int>(off);
                     }
@@ -1042,7 +1064,7 @@ static void usbIsoThreadMain() {
                     }
                 }
             }
-            for (int idx = 0; idx < 8; ++idx) {
+            for (int idx = 0; idx < 16; ++idx) {
                 if (pending800[idx].valid && pending800[idx].uframe <= curUframe) {
                     pending800[idx].valid = false;
                 }
@@ -1212,7 +1234,7 @@ static void usbIsoThreadMain() {
                                 pending800[pendingWriteIdx].uframe = curUframe;
                                 std::memcpy(pending800[pendingWriteIdx].data, pktPtr, 800);
                                 pending800[pendingWriteIdx].valid = true;
-                                pendingWriteIdx = (pendingWriteIdx + 1) & 7;
+                                pendingWriteIdx = (pendingWriteIdx + 1) & 15;
                             }
                         } else if (isDepth) {
                             dispatchDepthRb(pktPtr, static_cast<int>(desc.actual_length), false, curUframe, 0);
@@ -1485,6 +1507,27 @@ Java_com_kinectviewer_otg_MainActivity_nativePollDepth(
         auto* out = static_cast<uint8_t*>(env->GetDirectBufferAddress(depthBuf));
         if (out) {
             unpackDepth11Bit(g_depthScratch, g_depthUnpacked);
+            if (!g_bandRawPrinted && g_totalDepthFrames >= 8) {
+                g_bandRawPrinted = true;
+                static constexpr int SAMPLE_ROWS[6] = {40, 120, 200, 280, 340, 420};
+                char bbuf[260];
+                int bp = std::snprintf(bbuf, sizeof(bbuf), "BAND_RAW");
+                for (int rIdx = 0; rIdx < 6; ++rIdx) {
+                    int row = SAMPLE_ROWS[rIdx];
+                    int base = row * WIDTH;
+                    int c0 = 0, c2047 = 0, cValid = 0;
+                    for (int x = 0; x < WIDTH; ++x) {
+                        uint16_t v = g_depthUnpacked[base + x] & 0x7FF;
+                        if (v == 0) c0++;
+                        else if (v == 2047) c2047++;
+                        else cValid++;
+                    }
+                    if (bp > 0 && bp < static_cast<int>(sizeof(bbuf)) - 36) {
+                        bp += std::snprintf(bbuf + bp, sizeof(bbuf) - bp, " y%d=%d/%d/%d", row, cValid, c2047, c0);
+                    }
+                }
+                appendInitLog(bbuf);
+            }
             fillDepthGapsFromNeighbors(g_depthUnpacked, g_depthScratchStart, g_depthScratchEnd, g_depthScratchStride);
             renderDepthRgba(g_depthUnpacked, out);
             return 1;
