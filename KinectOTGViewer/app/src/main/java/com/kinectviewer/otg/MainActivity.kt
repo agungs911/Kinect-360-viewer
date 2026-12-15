@@ -70,6 +70,9 @@ class MainActivity : AppCompatActivity() {
         private const val MAX_MOCAP_FRAMES = 5400
         private const val KINECT_VID = 0x045E
         private val KINECT_CAMERA_PIDS = setOf(0x02AE, 0x02BF, 0x02C2)
+        private const val VISION_W = 320
+        private const val VISION_H = 240
+        private const val VISION_SCALE = 2f
         // Motor (0x02B0) sengaja diabaikan agar daya OTG hemat & tidak butuh izin interface tambahan
 
         init {
@@ -107,7 +110,11 @@ class MainActivity : AppCompatActivity() {
     private val depthUiPending = AtomicBoolean(false)
     private val frontUiPending = AtomicBoolean(false)
     private val isVisionBusy = AtomicBoolean(false)
+    private val isFaceBusy = AtomicBoolean(false)
     private var lastVisionMs = 0L
+    private var lastFaceMs = 0L
+    private var lastMocapUiMs = 0L
+    private var lastShownJointCount = -1
     @Volatile
     private var streamMode = 0 // 0 = Depth 11-bit (Kinect Laser), 1 = Kamera Internal Depan
 
@@ -147,11 +154,15 @@ class MainActivity : AppCompatActivity() {
     private val depthOverlayBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
     private val frontCleanBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
     private val frontOverlayBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
-    private val visionWorkBitmap = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
+    private val visionWorkBitmap = Bitmap.createBitmap(VISION_W, VISION_H, Bitmap.Config.ARGB_8888)
+    private val faceWorkBitmap = Bitmap.createBitmap(VISION_W, VISION_H, Bitmap.Config.ARGB_8888)
+    private val visionWorkDstRect = android.graphics.Rect(0, 0, VISION_W, VISION_H)
+    private val visionScalePaint = Paint().apply { isFilterBitmap = true }
     private val depthOverlayCanvas = Canvas(depthOverlayBitmap)
     private val frontCleanCanvas = Canvas(frontCleanBitmap)
     private val frontOverlayCanvas = Canvas(frontOverlayBitmap)
     private val visionWorkCanvas = Canvas(visionWorkBitmap)
+    private val faceWorkCanvas = Canvas(faceWorkBitmap)
 
     private val depthRgba = ByteBuffer.allocateDirect(640 * 480 * 4)
     private val statsOut = IntArray(12)
@@ -185,11 +196,14 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var latestOverlay = OverlaySnapshot()
+    @Volatile
+    private var latestFaces: List<android.graphics.Rect> = emptyList()
 
     private val faceDetector by lazy {
         FaceDetection.getClient(
             FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                .setMinFaceSize(0.18f)
                 .build()
         )
     }
@@ -198,6 +212,7 @@ class MainActivity : AppCompatActivity() {
         PoseDetection.getClient(
             PoseDetectorOptions.Builder()
                 .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
+                .setPreferredHardwareConfigs(PoseDetectorOptions.CPU_GPU)
                 .build()
         )
     }
@@ -607,8 +622,7 @@ class MainActivity : AppCompatActivity() {
                             depthBitmap.copyPixelsFromBuffer(depthRgba)
                             renderDepthWithCachedOverlay()
                             val nowVision = System.currentTimeMillis()
-                            val visionInterval = if (isRecordingMocap.get()) 180L else 450L
-                            if (nowVision - lastVisionMs >= visionInterval) {
+                            if (nowVision - lastVisionMs >= 33L) {
                                 lastVisionMs = nowVision
                                 triggerAsyncVision(depthBitmap, skipFace = true)
                             }
@@ -898,9 +912,13 @@ class MainActivity : AppCompatActivity() {
                     frontCleanCanvas.drawBitmap(rawBmp, matrix, null)
                     renderFrontWithCachedOverlay()
                     val nowVision = System.currentTimeMillis()
-                    if (nowVision - lastVisionMs >= 110L) {
+                    if (nowVision - lastVisionMs >= 33L) {
                         lastVisionMs = nowVision
-                        triggerAsyncVision(frontCleanBitmap)
+                        triggerAsyncVision(frontCleanBitmap, skipFace = false)
+                    }
+                    if (nowVision - lastFaceMs >= 160L) {
+                        lastFaceMs = nowVision
+                        triggerAsyncFace(frontCleanBitmap)
                     }
                 }
             } finally {
@@ -982,9 +1000,9 @@ class MainActivity : AppCompatActivity() {
                 MocapJoint(
                     id = lm.landmarkType,
                     name = landmarkName(lm.landmarkType),
-                    x = p3.x,
-                    y = p3.y,
-                    z = p3.z,
+                    x = p3.x * VISION_SCALE,
+                    y = p3.y * VISION_SCALE,
+                    z = p3.z * VISION_SCALE,
                     vis = lm.inFrameLikelihood
                 )
             )
@@ -1154,7 +1172,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun triggerAsyncVision(sourceBitmap: Bitmap, skipFace: Boolean = false) {
         if (!isVisionBusy.compareAndSet(false, true)) return
-        visionWorkCanvas.drawBitmap(sourceBitmap, 0f, 0f, null)
+        visionWorkCanvas.drawBitmap(sourceBitmap, null, visionWorkDstRect, visionScalePaint)
         val image = InputImage.fromBitmap(visionWorkBitmap, 0)
         val pairs = listOf(
             PoseLandmark.LEFT_SHOULDER to PoseLandmark.RIGHT_SHOULDER,
@@ -1177,37 +1195,62 @@ class MainActivity : AppCompatActivity() {
                 val a = pose.getPoseLandmark(aType)
                 val b = pose.getPoseLandmark(bType)
                 if (a != null && b != null) {
-                    bones.add(floatArrayOf(a.position.x, a.position.y, b.position.x, b.position.y))
+                    bones.add(
+                        floatArrayOf(
+                            a.position.x * VISION_SCALE,
+                            a.position.y * VISION_SCALE,
+                            b.position.x * VISION_SCALE,
+                            b.position.y * VISION_SCALE
+                        )
+                    )
                 }
             }
-            val joints = pose.allPoseLandmarks.map { floatArrayOf(it.position.x, it.position.y) }
-            if (skipFace) {
-                latestOverlay = OverlaySnapshot(bones, joints, emptyList())
-                if (!isRecordingMocap.get()) {
-                    val frameCnt: Int
-                    synchronized(mocapLock) { frameCnt = mocapFrames.size }
-                    runOnUiThread {
-                        mocapStatusText.text = "Mocap siap · ${frameCnt} frame tersimpan · Sendi aktif: ${joints.size}"
-                    }
-                }
-                isVisionBusy.set(false)
+            val joints = pose.allPoseLandmarks.map {
+                floatArrayOf(it.position.x * VISION_SCALE, it.position.y * VISION_SCALE)
+            }
+            val activeFaces = if (skipFace) emptyList() else latestFaces
+            latestOverlay = OverlaySnapshot(bones, joints, activeFaces)
+            val nowUi = System.currentTimeMillis()
+            val shouldUpdateText = !isRecordingMocap.get() &&
+                (joints.size != lastShownJointCount || nowUi - lastMocapUiMs >= 300L)
+            val frameCnt = if (shouldUpdateText) {
+                lastMocapUiMs = nowUi
+                lastShownJointCount = joints.size
+                synchronized(mocapLock) { mocapFrames.size }
             } else {
-                faceDetector.process(image).addOnSuccessListener { faces ->
-                    val faceRects = faces.map { it.boundingBox }
-                    latestOverlay = OverlaySnapshot(bones, joints, faceRects)
-                    if (!isRecordingMocap.get()) {
-                        val frameCnt: Int
-                        synchronized(mocapLock) { frameCnt = mocapFrames.size }
-                        runOnUiThread {
-                            mocapStatusText.text = "Mocap siap · ${frameCnt} frame tersimpan · Sendi aktif: ${joints.size}"
-                        }
-                    }
-                }.addOnCompleteListener {
-                    isVisionBusy.set(false)
+                0
+            }
+            runOnUiThread {
+                if (streamMode == 0 && !depthUiPending.get()) {
+                    renderDepthWithCachedOverlay()
+                } else if (streamMode == 1 && frontCamActive.get() && !frontUiPending.get()) {
+                    renderFrontWithCachedOverlay()
+                }
+                if (shouldUpdateText) {
+                    mocapStatusText.text = "Mocap siap · ${frameCnt} frame tersimpan · Sendi aktif: ${joints.size}"
                 }
             }
+            isVisionBusy.set(false)
         }.addOnFailureListener {
             isVisionBusy.set(false)
+        }
+    }
+
+    private fun triggerAsyncFace(sourceBitmap: Bitmap) {
+        if (!isFaceBusy.compareAndSet(false, true)) return
+        faceWorkCanvas.drawBitmap(sourceBitmap, null, visionWorkDstRect, visionScalePaint)
+        val image = InputImage.fromBitmap(faceWorkBitmap, 0)
+        faceDetector.process(image).addOnSuccessListener { faces ->
+            val scale = VISION_SCALE.toInt()
+            val rects = faces.map { f ->
+                val b = f.boundingBox
+                android.graphics.Rect(b.left * scale, b.top * scale, b.right * scale, b.bottom * scale)
+            }
+            latestFaces = rects
+            val cur = latestOverlay
+            latestOverlay = OverlaySnapshot(cur.bones, cur.joints, rects)
+        }.addOnCompleteListener {
+            isFaceBusy.set(false)
         }
     }
 
